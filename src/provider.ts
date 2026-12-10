@@ -84,6 +84,21 @@ export const REFRESH_REUSE_GRACE_MS = 10_000;
 const MAX_REUSE_GRACE_MS = 60_000;
 const MAX_DEVICE_LABEL = 120;
 const OFFLINE_ACCESS = 'offline_access';
+
+/** The event a logout token carries (OpenID Connect Back-Channel Logout 1.0, 2.4). */
+export const BACKCHANNEL_LOGOUT_EVENT = 'http://schemas.openid.net/event/backchannel-logout';
+/** A logout token is sent the moment it is signed; two minutes covers clock
+ *  skew and a slow hop, and bounds how long a captured one is worth anything. */
+const LOGOUT_TOKEN_TTL_S = 120;
+/** Twelve tries, the waits doubling from thirty seconds to an hour: an app that
+ *  is down for a deploy hears within minutes, one that is down for most of a
+ *  day still hears, and one that never answers stops being asked. */
+const MAX_LOGOUT_ATTEMPTS = 12;
+const LOGOUT_RETRY_BASE_MS = 30_000;
+const LOGOUT_RETRY_MAX_MS = 60 * 60_000;
+/** Kept for an operator to read, then swept. */
+const DELIVERED_KEEP_MS = 7 * 24 * 60 * 60 * 1000;
+const ABANDONED_KEEP_MS = 30 * 24 * 60 * 60 * 1000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 const sha256 = (value: string): string => createHash('sha256').update(value).digest('base64url');
@@ -147,6 +162,14 @@ export interface ClientInput {
    *  `refreshTokens`. Registering a client again WITHOUT it revokes every
    *  refresh family the client holds. */
   allowRefresh?: boolean;
+  /**
+   * Where to POST a logout token (OpenID Connect Back-Channel Logout 1.0) when
+   * a person who signed in to this client has every session ended: a password
+   * change or reset, "sign out everywhere", an email or MFA change, a deletion.
+   * https, or http on loopback; no fragment. Needs sql/013_oidc_backchannel.sql.
+   * Omitted, the client is never told, and keeps whatever session it minted.
+   */
+  backchannelLogoutUri?: string;
 }
 
 export interface ClientRecord {
@@ -156,6 +179,7 @@ export interface ClientRecord {
   redirectUris: readonly string[];
   firstParty: boolean;
   allowRefresh: boolean;
+  backchannelLogoutUri: string | null;
   disabledAt: Date | null;
 }
 
@@ -288,6 +312,24 @@ export interface ProviderOptions {
   refreshTokens?: boolean | RefreshOptions;
 }
 
+export interface DeliverLogoutsOptions {
+  /** At most this many notices per call. Default 50. */
+  limit?: number;
+  /** How long to wait for a client to answer, in ms. Default 5000. */
+  timeoutMs?: number;
+  /** The HTTP client. Default the global `fetch`; tests pass their own. */
+  fetch?: typeof fetch;
+}
+
+export interface DeliveredLogouts {
+  /** Answered 200 or 204. */
+  delivered: number;
+  /** Failed, and will be tried again. */
+  retrying: number;
+  /** Failed for the last time, or the client no longer takes notices. */
+  abandoned: number;
+}
+
 export interface Paths {
   authorization: string;
   token: string;
@@ -346,10 +388,32 @@ export interface OidcIssuer {
    *  appearing in JWKS until `sweep` drops it, so tokens already out there
    *  still verify. */
   rotateKey(): Promise<string>;
+  /**
+   * Send the back-channel logout notices that are due (sql/013_oidc_backchannel.sql).
+   * The core queues one, in the same transaction, for every client a person
+   * signed in to that has a `backchannelLogoutUri`, whenever it ends all of
+   * their sessions. Each is a logout token (signed with the ID-token key,
+   * `typ: logout+jwt`, `sub` the person, `aud` the client, a fresh `jti`)
+   * POSTed as `logout_token`. A 200 or 204 is delivery; anything else, a
+   * redirect included, is a failure, retried with a doubling wait from thirty
+   * seconds to an hour, twelve times in all.
+   *
+   * Call it often: from the worker that runs `sweep`, every few seconds, and
+   * right after a request that revoked sessions if the host can. Safe to run
+   * in several processes at once: a notice is claimed before it is sent.
+   */
+  deliverLogouts(opts?: DeliverLogoutsOptions): Promise<DeliveredLogouts>;
   /** Delete expired codes and access tokens, keys retired long enough that
-   *  nothing they signed can still be alive, and refresh families that are
-   *  revoked, past their absolute expiry, or idle past their idle expiry. */
-  sweep(): Promise<{ codes: number; accessTokens: number; keys: number; refreshFamilies: number }>;
+   *  nothing they signed can still be alive, refresh families that are
+   *  revoked, past their absolute expiry, or idle past their idle expiry, and
+   *  logout notices delivered a week ago or abandoned a month ago. */
+  sweep(): Promise<{
+    codes: number;
+    accessTokens: number;
+    keys: number;
+    refreshFamilies: number;
+    logoutDeliveries: number;
+  }>;
 }
 
 interface ClientRow {
@@ -359,6 +423,7 @@ interface ClientRow {
   redirect_uris: string[];
   first_party: boolean;
   allow_refresh: boolean;
+  backchannel_logout_uri: string | null;
   disabled_at: Date | null;
 }
 
@@ -403,10 +468,12 @@ const toClient = (r: ClientRow): ClientRecord => ({
   redirectUris: r.redirect_uris,
   firstParty: r.first_party,
   allowRefresh: r.allow_refresh,
+  backchannelLogoutUri: r.backchannel_logout_uri,
   disabledAt: r.disabled_at,
 });
 
-const CLIENT_COLUMNS = 'client_id, name, secret_hash, redirect_uris, first_party, allow_refresh, disabled_at';
+const CLIENT_COLUMNS =
+  'client_id, name, secret_hash, redirect_uris, first_party, allow_refresh, backchannel_logout_uri, disabled_at';
 /** One message for every refusal of a refresh token: telling a caller WHICH is
  *  telling an attacker which. */
 const REFRESH_REFUSED = 'the refresh token is unknown, expired, revoked, or was not issued to this client';
@@ -493,6 +560,23 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
       .setAudience(clientId)
       .setIssuedAt(Math.floor(now.getTime() / 1000))
       .setExpirationTime(Math.floor(now.getTime() / 1000) + ID_TOKEN_TTL_S)
+      .sign(key);
+  }
+
+  /** A logout token for one person at one client. Signed when it is sent, so
+   *  `iat` is the moment of sending and a retry is a new token. */
+  async function signLogoutToken(clientId: string, userId: string, now: Date): Promise<string> {
+    const { kid, privateJwk } = await activeKey();
+    const key = await jose.importJWK(privateJwk, ALG);
+    const iat = Math.floor(now.getTime() / 1000);
+    return new jose.SignJWT({ events: { [BACKCHANNEL_LOGOUT_EVENT]: {} } })
+      .setProtectedHeader({ alg: ALG, kid, typ: 'logout+jwt' })
+      .setIssuer(issuer)
+      .setSubject(userId)
+      .setAudience(clientId)
+      .setIssuedAt(iat)
+      .setExpirationTime(iat + LOGOUT_TOKEN_TTL_S)
+      .setJti(randomBytes(16).toString('base64url'))
       .sign(key);
   }
 
@@ -693,22 +777,25 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
   return {
     async registerClient(input) {
       if (input.redirectUris.length === 0) refuse('invalid_request', 'a client needs at least one redirect_uri');
-      for (const uri of input.redirectUris) {
+      const checkUri = (uri: string, what: string): void => {
         let parsed: URL;
         try {
           parsed = new URL(uri);
         } catch {
-          return refuse('invalid_request', `redirect_uri is not a URL: ${uri}`);
+          refuse('invalid_request', `${what} is not a URL: ${uri}`);
+          return;
         }
         // http is allowed only on loopback, the same rule the client half
         // applies to issuers, and for the same reason.
         const loopback =
           parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '[::1]';
         if (parsed.protocol !== 'https:' && !(parsed.protocol === 'http:' && loopback)) {
-          refuse('invalid_request', `redirect_uri must be https (or http on loopback): ${uri}`);
+          refuse('invalid_request', `${what} must be https (or http on loopback): ${uri}`);
         }
-        if (parsed.hash) refuse('invalid_request', `redirect_uri must not carry a fragment: ${uri}`);
-      }
+        if (parsed.hash) refuse('invalid_request', `${what} must not carry a fragment: ${uri}`);
+      };
+      for (const uri of input.redirectUris) checkUri(uri, 'redirect_uri');
+      if (input.backchannelLogoutUri !== undefined) checkUri(input.backchannelLogoutUri, 'backchannel_logout_uri');
       const allowRefresh = input.allowRefresh ?? false;
       if (allowRefresh && !refresh) {
         refuse('invalid_request', 'allowRefresh needs an issuer created with refreshTokens');
@@ -720,12 +807,14 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
       }
       return db.transaction(async (tx) => {
         const rows = await tx.query<ClientRow>(
-          `INSERT INTO identity.oidc_clients (client_id, name, secret_hash, redirect_uris, first_party, allow_refresh)
-           VALUES ($1, $2, $3, $4::text[], $5, $6)
+          `INSERT INTO identity.oidc_clients
+             (client_id, name, secret_hash, redirect_uris, first_party, allow_refresh, backchannel_logout_uri)
+           VALUES ($1, $2, $3, $4::text[], $5, $6, $7)
            ON CONFLICT (client_id) DO UPDATE
              SET name = EXCLUDED.name, secret_hash = EXCLUDED.secret_hash,
                  redirect_uris = EXCLUDED.redirect_uris, first_party = EXCLUDED.first_party,
-                 allow_refresh = EXCLUDED.allow_refresh, disabled_at = NULL
+                 allow_refresh = EXCLUDED.allow_refresh,
+                 backchannel_logout_uri = EXCLUDED.backchannel_logout_uri, disabled_at = NULL
            RETURNING ${CLIENT_COLUMNS}`,
           [
             input.clientId,
@@ -734,6 +823,7 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
             input.redirectUris,
             input.firstParty ?? false,
             allowRefresh,
+            input.backchannelLogoutUri ?? null,
           ],
         );
         // Taking the flag away ends what was issued under it, in the same
@@ -859,6 +949,15 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
       const user = users[0];
       if (!user) refuse('invalid_grant', 'the account behind this code no longer exists');
       const account = user as NonNullable<typeof user>;
+
+      // Who has signed in where (sql/013_oidc_backchannel.sql): the clients a
+      // back-channel logout is owed to when this person's sessions end.
+      await db.query(
+        `INSERT INTO identity.oidc_client_users (client_id, user_id, first_signed_in_at, last_signed_in_at)
+         VALUES ($1, $2, $3, $3)
+         ON CONFLICT (client_id, user_id) DO UPDATE SET last_signed_in_at = EXCLUDED.last_signed_in_at`,
+        [client.client_id, account.id, now],
+      );
 
       const idToken = await signIdToken(account, input.clientId, now, found.nonce);
 
@@ -1072,6 +1171,8 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
           revocation_endpoint_auth_methods_supported: ['client_secret_post', 'none'],
           code_challenge_methods_supported: ['S256'],
           claims_supported: ['sub', 'iss', 'aud', 'exp', 'iat', 'email', 'email_verified', 'name'],
+          backchannel_logout_supported: true,
+          backchannel_logout_session_supported: false,
         };
       }
       return {
@@ -1090,7 +1191,95 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
         // that reads this and omits PKCE is refused.
         code_challenge_methods_supported: ['S256'],
         claims_supported: ['sub', 'iss', 'aud', 'exp', 'iat', 'email', 'email_verified', 'name'],
+        // A client registered with a backchannelLogoutUri is sent a logout
+        // token when the person's sessions end. No `sid`: the issuer keeps no
+        // session per client, so every logout is for the whole person.
+        backchannel_logout_supported: true,
+        backchannel_logout_session_supported: false,
       };
+    },
+
+    async deliverLogouts(options = {}) {
+      const limit = Math.max(1, Math.min(options.limit ?? 50, 500));
+      const timeoutMs = options.timeoutMs ?? 5000;
+      const send = options.fetch ?? fetch;
+      const now = clock();
+      const report: DeliveredLogouts = { delivered: 0, retrying: 0, abandoned: 0 };
+
+      // A client that stopped taking notices (its URI removed, or disabled)
+      // will not start again for these: they are closed, not left to retry.
+      const closed = await db.query(
+        `UPDATE identity.oidc_logout_deliveries d
+            SET abandoned_at = $1, last_error = 'the client no longer takes logout notices'
+           FROM identity.oidc_clients c
+          WHERE c.client_id = d.client_id AND d.delivered_at IS NULL AND d.abandoned_at IS NULL
+            AND (c.backchannel_logout_uri IS NULL OR c.disabled_at IS NOT NULL)
+          RETURNING 1`,
+        [now],
+      );
+      report.abandoned += closed.length;
+
+      // Claim before sending: the lease moves next_attempt_at past the send's
+      // own timeout, so another process running this at the same moment skips
+      // these rows rather than sending each notice twice.
+      const lease = new Date(now.getTime() + timeoutMs + 30_000);
+      const due = await db.query<{ id: string; client_id: string; user_id: string; attempts: number; uri: string }>(
+        `WITH due AS (
+           SELECT d.id FROM identity.oidc_logout_deliveries d
+            WHERE d.delivered_at IS NULL AND d.abandoned_at IS NULL AND d.next_attempt_at <= $1
+            ORDER BY d.next_attempt_at
+            LIMIT $2
+            FOR UPDATE SKIP LOCKED
+         )
+         UPDATE identity.oidc_logout_deliveries d
+            SET attempts = d.attempts + 1, next_attempt_at = $3
+           FROM due, identity.oidc_clients c
+          WHERE d.id = due.id AND c.client_id = d.client_id
+         RETURNING d.id::text AS id, d.client_id, d.user_id::text AS user_id, d.attempts, c.backchannel_logout_uri AS uri`,
+        [now, limit, lease],
+      );
+
+      for (const notice of due) {
+        let failure: string | null = null;
+        try {
+          const logoutToken = await signLogoutToken(notice.client_id, notice.user_id, now);
+          const res = await send(notice.uri, {
+            method: 'POST',
+            headers: { 'content-type': 'application/x-www-form-urlencoded' },
+            body: new URLSearchParams({ logout_token: logoutToken }).toString(),
+            // A redirect is a failure, not an instruction: the URI is the one an
+            // operator registered, and a token is not followed elsewhere.
+            redirect: 'manual',
+            signal: AbortSignal.timeout(timeoutMs),
+          });
+          await res.body?.cancel().catch(() => {});
+          if (res.status !== 200 && res.status !== 204) failure = `HTTP ${res.status}`;
+        } catch (e) {
+          failure = e instanceof Error ? `${e.name}: ${e.message}` : String(e);
+        }
+
+        if (failure === null) {
+          await db.query(
+            `UPDATE identity.oidc_logout_deliveries SET delivered_at = $2, last_error = NULL WHERE id = $1`,
+            [notice.id, now],
+          );
+          report.delivered++;
+        } else if (notice.attempts >= MAX_LOGOUT_ATTEMPTS) {
+          await db.query(
+            `UPDATE identity.oidc_logout_deliveries SET abandoned_at = $2, last_error = $3 WHERE id = $1`,
+            [notice.id, now, failure.slice(0, 500)],
+          );
+          report.abandoned++;
+        } else {
+          const wait = Math.min(LOGOUT_RETRY_BASE_MS * 2 ** (notice.attempts - 1), LOGOUT_RETRY_MAX_MS);
+          await db.query(
+            `UPDATE identity.oidc_logout_deliveries SET next_attempt_at = $2, last_error = $3 WHERE id = $1`,
+            [notice.id, new Date(now.getTime() + wait), failure.slice(0, 500)],
+          );
+          report.retrying++;
+        }
+      }
+      return report;
     },
 
     async jwks() {
@@ -1137,7 +1326,20 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
           RETURNING 1`,
         [now],
       );
-      return { codes: codes.length, accessTokens: tokens.length, keys: keys.length, refreshFamilies: families.length };
+      const deliveries = await db.query(
+        `DELETE FROM identity.oidc_logout_deliveries
+          WHERE (delivered_at IS NOT NULL AND delivered_at < $1)
+             OR (abandoned_at IS NOT NULL AND abandoned_at < $2)
+          RETURNING 1`,
+        [new Date(now.getTime() - DELIVERED_KEEP_MS), new Date(now.getTime() - ABANDONED_KEEP_MS)],
+      );
+      return {
+        codes: codes.length,
+        accessTokens: tokens.length,
+        keys: keys.length,
+        refreshFamilies: families.length,
+        logoutDeliveries: deliveries.length,
+      };
     },
   };
 }
