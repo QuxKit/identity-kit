@@ -176,6 +176,8 @@ const STATUS: Partial<Record<IdentityErrorCode, number>> = {
   passkey_verification_failed: 400,
   passkey_counter_regression: 403,
   unknown_provider: 404,
+  // Back-Channel Logout 1.0, 2.8: a refused logout token is answered 400.
+  invalid_logout_token: 400,
   // Forbidden, not 400: the request is well formed and the server is refusing
   // it — and the refusal is about the server's state, never this address.
   registration_closed: 403,

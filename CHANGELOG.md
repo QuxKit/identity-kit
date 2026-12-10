@@ -8,6 +8,24 @@ All notable changes to this project are documented here. The format follows
 
 ### Added
 
+- **Back-channel logout** (OpenID Connect Back-Channel Logout 1.0; issue #47).
+  A web app that signs in against the issuer keeps its own session, and until
+  now never heard when the person's sessions ended at the issuer.
+  - Issuer (`sql/013_oidc_backchannel.sql`, **required with `012`** by
+    `identity-kit/provider`): `registerClient({ backchannelLogoutUri })`;
+    `ClientRecord.backchannelLogoutUri`; each code exchange records who signed in
+    where; every revocation of all of a person's sessions (password change or
+    reset, sign out everywhere, email or MFA change, deletion) queues a notice in
+    the same transaction for each such client; `issuer.deliverLogouts({ limit,
+    timeoutMs, fetch })` sends them as signed `logout+jwt` tokens, retrying with
+    backoff and abandoning after twelve tries. Discovery advertises
+    `backchannel_logout_supported`. `sweep()` reports `logoutDeliveries`.
+    `BACKCHANNEL_LOGOUT_EVENT` is exported.
+  - App (`sql/014_oidc_logout_receive.sql`, with `004`): `oidc.verifyLogoutToken`,
+    `oidc.logout` (verify, then end every session of the linked account),
+    `oidc.sweep()`. New error code `invalid_logout_token` (HTTP 400).
+    New revocation reason `issuer_logout`.
+
 - **Refresh tokens for the issuer's phone and desktop apps**
   (`sql/012_oidc_refresh.sql`, **required with `009`** by `identity-kit/provider`).
   Opt-in twice: `createOidcIssuer({ refreshTokens: true | { absoluteTtlMs,
@@ -82,6 +100,13 @@ All notable changes to this project are documented here. The format follows
   `assertRegistrationAllowed` helpers.
 
 ### Fixed
+
+- `changePassword` writes the new hash, records the event and revokes the other
+  sessions in **one transaction**, as `resetPassword` already did: a failure
+  part way no longer leaves the password changed and the old sessions alive.
+- Revoking all of a person's sessions now also deletes the five-minute OIDC
+  access tokens issued without a refresh family (web sign-ins), which until now
+  kept answering `userinfo` until they expired.
 
 - **API keys stay within their prefix.** Instances with different prefixes can
   share `identity.api_keys`, and one owner can hold keys of several kinds (a

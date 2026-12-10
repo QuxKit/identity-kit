@@ -202,8 +202,8 @@ const { redirectTo } = await issuer.authorize({
 return Response.redirect(redirectTo, 303);
 ```
 
-Apply `sql/009_oidc_provider.sql` and `sql/012_oidc_refresh.sql` (both required
-by the provider), serve `issuer.discovery()` at
+Apply `sql/009_oidc_provider.sql`, `sql/012_oidc_refresh.sql` and
+`sql/013_oidc_backchannel.sql` (all required by the provider), serve `issuer.discovery()` at
 `/.well-known/openid-configuration`, `issuer.jwks()`, and routes for
 `issuer.token()` and `issuer.userinfo()`. `identity-kit/http` does not mount
 these: the token endpoint is form-encoded and answers in OAuth's error shape,
@@ -380,6 +380,71 @@ from two code paths with an old token will sign its own user out, which is the
 reuse detection working. Replace the stored token as soon as a response arrives,
 before using the new access token. Treat `invalid_grant` as "signed out": clear
 the store and send the person through the browser.
+
+### Back-channel logout
+
+A web app that signs in against the issuer mints its **own** session from the
+ID token. Without this, nothing tells it when the person changes their password
+at the issuer, resets it, signs out everywhere, changes their email or second
+factor, or closes the account, so an attacker's session there outlives the very
+step that was meant to end it. This is
+[OpenID Connect Back-Channel Logout 1.0](https://openid.net/specs/openid-connect-backchannel-1_0.html).
+
+**At the issuer.** Apply `sql/013_oidc_backchannel.sql` (required with `012`)
+and register each web app with where it wants to be told:
+
+```ts
+await issuer.registerClient({
+  clientId: 'chat', name: 'qux.chat', secret, redirectUris: ['https://qux.chat/api/auth/callback'],
+  firstParty: true,
+  backchannelLogoutUri: 'https://qux.chat/api/auth/backchannel-logout',
+});
+```
+
+Every code exchange records that the person signed in to that client. Whenever
+the core ends all of a person's sessions it queues, **in the same
+transaction**, one notice per client they signed in to that has a
+`backchannelLogoutUri`, and forgets the sign-in. Deliver them from a worker:
+
+```ts
+setInterval(() => issuer.deliverLogouts().catch(log), 5_000);
+```
+
+Each is a logout token (`typ: logout+jwt`, signed with the ID-token key, `sub`
+the person, `aud` the client, the back-channel event, a fresh `jti`, no `nonce`)
+POSTed as `logout_token`. 200 or 204 is delivery; anything else, a redirect
+included, is retried with a doubling wait from 30 seconds to an hour, twelve
+times, then abandoned with the last error kept on the row. Several processes may
+run it at once. There is no `sid`: the issuer keeps no session per client, so
+every logout is for the whole person.
+
+**In the app.** Apply `sql/014_oidc_logout_receive.sql` (after `004`) and add
+the route:
+
+```ts
+// POST /api/auth/backchannel-logout  (form: logout_token)
+export async function POST(req: Request) {
+  const form = await req.formData();
+  try {
+    await oidc.logout('quxcloud', String(form.get('logout_token') ?? ''));
+    return new Response(null, { status: 200, headers: { 'cache-control': 'no-store' } });
+  } catch (e) {
+    if (IdentityError.is(e) && e.code === 'invalid_logout_token')
+      return new Response(null, { status: 400, headers: { 'cache-control': 'no-store' } });
+    throw e;
+  }
+}
+```
+
+`logout` verifies the token (signature against the issuer's JWKS, `iss`, `aud`,
+`iat` within five minutes, the event, a `sub`, no `nonce`, a `jti` not seen
+before) and ends every session, refresh families included, of the local account
+linked to that person through that provider. A person the app has never seen is
+not an error. `verifyLogoutToken` does the checks alone. Run `oidc.sweep()` on
+a schedule to forget old `jti`s.
+
+Revoking a person's sessions also now deletes the five-minute access tokens web
+sign-ins were given for `userinfo`, which belong to no refresh family.
 
 ## Rate limiting
 
@@ -785,11 +850,15 @@ adds `users.realm` and makes `(realm, email)` the unique key (required by the co
 see [Realms](#realms)); `011_apikey_roll.sql` adds `rolled_from`, `replaced_by` and
 `rolled_at` to `api_keys` (opt-in, with `003`); `012_oidc_refresh.sql` adds
 `oidc_clients.allow_refresh`, the refresh-token families and their tokens, and
-`oidc_access_tokens.family_id` (required with `009`). Everything else cascades on delete; every file is re-runnable,
+`oidc_access_tokens.family_id` (required with `009`); `013_oidc_backchannel.sql`
+adds `oidc_clients.backchannel_logout_uri`, who signed in where, and the logout
+outbox (required with `012`); `014_oidc_logout_receive.sql` adds the logout-token
+replay table (with `004`, for an app that receives back-channel logouts).
+Everything else cascades on delete; every file is re-runnable,
 applied in order:
 
 ```sh
-for f in 001_identity 002_mfa 003_apikeys 004_oidc 005_hardening 006_events 007_passkeys 008_magic 009_oidc_provider 010_realms 011_apikey_roll 012_oidc_refresh; do
+for f in 001_identity 002_mfa 003_apikeys 004_oidc 005_hardening 006_events 007_passkeys 008_magic 009_oidc_provider 010_realms 011_apikey_roll 012_oidc_refresh 013_oidc_backchannel 014_oidc_logout_receive; do
   psql -v ON_ERROR_STOP=1 -f "node_modules/@quxkit/identity-kit/sql/$f.sql"
 done
 ```

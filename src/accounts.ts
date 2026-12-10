@@ -438,23 +438,30 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       if (!ok) throw new IdentityError({ code: 'bad_credentials' });
 
       const passwordHash = await credentials.hashPassword(next);
-      await db.query('UPDATE identity.users SET password_hash = $2, pepper_version = $3 WHERE id = $1', [
-        userId,
-        passwordHash,
-        config.pepperVersion,
-      ]);
-      await recordEvent(db, { userId, kind: 'password_changed', meta, at: now });
-      await revokeAllSessions(db, userId, keepSessionHash, undefined, undefined, 'password_changed');
-      const result: PasswordChanged = {};
-      if (keepSessionHash && config.rotateSessions) {
-        const rotated = await rotateSession(db, keepSessionHash, now, { authenticatedAt: now, realm });
-        if (rotated) result.rotated = rotated;
-      } else if (keepSessionHash) {
-        await db.query('UPDATE identity.sessions SET authenticated_at = $2 WHERE token_hash = $1', [
-          keepSessionHash,
-          now,
+      // One transaction, as in resetPassword: a failure after the new hash is
+      // written must not leave the password changed and every old session,
+      // and every app's sign-in, still alive. The hash is computed first, so
+      // the slow part holds no locks.
+      const result = await db.transaction<PasswordChanged>(async (tx) => {
+        await tx.query('UPDATE identity.users SET password_hash = $2, pepper_version = $3 WHERE id = $1', [
+          userId,
+          passwordHash,
+          config.pepperVersion,
         ]);
-      }
+        await recordEvent(tx, { userId, kind: 'password_changed', meta, at: now });
+        await revokeAllSessions(tx, userId, keepSessionHash, undefined, now, 'password_changed');
+        const changed: PasswordChanged = {};
+        if (keepSessionHash && config.rotateSessions) {
+          const rotated = await rotateSession(tx, keepSessionHash, now, { authenticatedAt: now, realm });
+          if (rotated) changed.rotated = rotated;
+        } else if (keepSessionHash) {
+          await tx.query('UPDATE identity.sessions SET authenticated_at = $2 WHERE token_hash = $1', [
+            keepSessionHash,
+            now,
+          ]);
+        }
+        return changed;
+      });
       await mailer.passwordChanged(user.email).catch((e) => warn(`password-changed mail failed: ${String(e)}`));
       return result;
     },

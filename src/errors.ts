@@ -44,6 +44,10 @@ export type IdentityFailure =
   | { code: 'unknown_provider'; provider: string }
   /** oidc: the token response carried no ID token. */
   | { code: 'no_id_token' }
+  /** oidc: a back-channel logout token was refused (signature, issuer,
+   *  audience, age, claims, or a `jti` already seen). The reason says which, for
+   *  the operator; the issuer is answered with a 400 either way. */
+  | { code: 'invalid_logout_token'; reason: string }
   /** provider: the request cannot be served as asked — an unregistered
    *  redirect_uri, missing PKCE, a client that is not first-party. Named for
    *  OAuth's own `invalid_request`, so a route can answer in the spec's terms. */
@@ -112,6 +116,8 @@ function describe(failure: IdentityFailure): string {
       return `oidc: unknown provider ${failure.provider}`;
     case 'no_id_token':
       return 'oidc: the token response carried no ID token';
+    case 'invalid_logout_token':
+      return `oidc: logout token refused: ${failure.reason}`;
     case 'invalid_challenge':
       return `passkeys: challenge ${failure.reason}`;
     case 'passkey_verification_failed':

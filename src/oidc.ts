@@ -14,15 +14,26 @@
 //   const { outcome } = await oidc.complete('google', req.url, { state, nonce, codeVerifier });
 //   if (outcome.kind === 'ok') mintSessionFor(outcome.userId);   // via the identity core
 //
+// Back-channel logout (sql/014_oidc_logout_receive.sql): an issuer that ends a
+// person's sessions POSTs a logout token to the URI it has for this app. The
+// route hands it to `logout`, which verifies it and ends every session of the
+// local account linked to that person, then answers 200; a refusal is an
+// IdentityError (`invalid_logout_token`) to answer 400:
+//
+//   const form = await req.formData();
+//   await oidc.logout('quxcloud', String(form.get('logout_token') ?? ''));
+//
 // `complete` deliberately does NOT mint a session — the host decides what a new
 // vs linked user gets (onboarding, a welcome), and session minting is the
 // identity core's job (createSession). OAuth stands in for the password, not for
 // the whole login.
 
+import * as jose from 'jose';
 import * as oauth from 'openid-client';
 
 import { IdentityError } from './errors.ts';
 import { type LinkResult, linkOrCreate, type ProviderClaims } from './oidc-link.ts';
+import { revokeAllSessions } from './sessions.ts';
 import type { Clock, RegistrationSetting, SqlExecutor } from './types.ts';
 
 export interface OidcProvider {
@@ -102,6 +113,34 @@ export interface OidcResult {
   claims: VerifiedClaims;
 }
 
+/** What a verified logout token said. */
+export interface LogoutClaims {
+  /** The person at the issuer: the `sub` the ID token carried at sign-in. */
+  subject: string;
+  /** The issuer's session id, when it sent one. identity-kit's issuer never
+   *  does: its logouts are for the whole person. */
+  sessionId: string | null;
+  jti: string;
+}
+
+export interface LogoutResult {
+  claims: LogoutClaims;
+  /** The local accounts linked to that person here (normally one; none when
+   *  they never signed in this way, which is not an error). */
+  userIds: string[];
+  /** Sessions ended, across them. */
+  revoked: number;
+}
+
+/** The event a logout token carries (Back-Channel Logout 1.0, 2.4). */
+const BACKCHANNEL_LOGOUT_EVENT = 'http://schemas.openid.net/event/backchannel-logout';
+/** A logout token older than this is refused, whatever its `exp` says: it is
+ *  sent the moment it is signed. */
+const LOGOUT_MAX_AGE_S = 300;
+const LOGOUT_CLOCK_TOLERANCE_S = 60;
+const LOGOUT_ALGS = ['ES256', 'ES384', 'ES512', 'RS256', 'RS384', 'RS512', 'PS256', 'PS384', 'PS512', 'EdDSA'];
+const LOGOUT_TYPES = new Set(['logout+jwt', 'application/logout+jwt', 'jwt']);
+
 export interface Oidc {
   begin(provider: string): Promise<BeginResult>;
   complete(
@@ -109,6 +148,19 @@ export interface Oidc {
     callbackUrl: string,
     checks: { state: string; nonce: string; codeVerifier: string },
   ): Promise<OidcResult>;
+  /**
+   * Verify a back-channel logout token from `provider` (Back-Channel Logout
+   * 1.0, 2.6): signed by a key in its JWKS, `iss` the issuer, `aud` this
+   * client, `iat` within five minutes, the logout event present, a `sub`, no
+   * `nonce`, and a `jti` not seen before (recorded in sql/014). Throws
+   * `invalid_logout_token` otherwise. Does not end any session; `logout` does.
+   */
+  verifyLogoutToken(provider: string, logoutToken: string): Promise<LogoutClaims>;
+  /** Verify it, then end every session of the local account(s) linked to that
+   *  person through `provider`, refresh families included. */
+  logout(provider: string, logoutToken: string): Promise<LogoutResult>;
+  /** Drop remembered logout-token ids that can no longer verify anyway. */
+  sweep(): Promise<{ logoutJtis: number }>;
 }
 
 export function createOidc(opts: OidcOptions): Oidc {
@@ -151,7 +203,93 @@ export function createOidc(opts: OidcOptions): Oidc {
     return c;
   };
 
+  const keySets = new Map<string, ReturnType<typeof jose.createRemoteJWKSet>>();
+  const refuseLogout = (reason: string): never => {
+    throw new IdentityError({ code: 'invalid_logout_token', reason });
+  };
+
+  async function verifyLogoutToken(name: string, logoutToken: string): Promise<LogoutClaims> {
+    const p = providerConfig(name);
+    const config = await discover(name);
+    const meta = config.serverMetadata();
+    if (!meta.jwks_uri) refuseLogout('the issuer publishes no jwks_uri');
+    let keys = keySets.get(name);
+    if (!keys) {
+      keys = jose.createRemoteJWKSet(new URL(meta.jwks_uri as string));
+      keySets.set(name, keys);
+    }
+    if (!logoutToken) refuseLogout('no logout_token');
+
+    let payload: jose.JWTPayload;
+    let typ: string | undefined;
+    try {
+      const verified = await jose.jwtVerify(logoutToken, keys, {
+        issuer: meta.issuer,
+        audience: p.clientId,
+        algorithms: LOGOUT_ALGS,
+        requiredClaims: ['iat', 'jti'],
+        maxTokenAge: LOGOUT_MAX_AGE_S,
+        clockTolerance: LOGOUT_CLOCK_TOLERANCE_S,
+        currentDate: clock(),
+      });
+      payload = verified.payload;
+      typ = verified.protectedHeader.typ;
+    } catch (e) {
+      return refuseLogout(e instanceof Error ? e.message : String(e));
+    }
+    // An ID token is a JWT signed by the same key for the same audience. What
+    // keeps one from being replayed here as a logout is the type, the events
+    // claim it never carries, and the nonce it usually does.
+    if (typ !== undefined && !LOGOUT_TYPES.has(typ.toLowerCase())) refuseLogout(`typ ${typ}`);
+    const events = payload.events;
+    if (
+      typeof events !== 'object' ||
+      events === null ||
+      typeof (events as Record<string, unknown>)[BACKCHANNEL_LOGOUT_EVENT] !== 'object'
+    ) {
+      refuseLogout('no back-channel logout event');
+    }
+    if ('nonce' in payload) refuseLogout('a logout token carries no nonce');
+    if (typeof payload.sub !== 'string' || payload.sub === '') refuseLogout('no sub');
+    if (typeof payload.jti !== 'string' || payload.jti === '') refuseLogout('no jti');
+    const sid = typeof payload.sid === 'string' ? payload.sid : null;
+
+    // Once only. Kept until the token could no longer verify by age.
+    const iat = payload.iat as number;
+    const keepUntil = new Date((iat + LOGOUT_MAX_AGE_S + LOGOUT_CLOCK_TOLERANCE_S) * 1000);
+    const fresh = await opts.db.query(
+      `INSERT INTO identity.oidc_logout_jtis (issuer, jti, expires_at) VALUES ($1, $2, $3)
+       ON CONFLICT (issuer, jti) DO NOTHING RETURNING 1`,
+      [meta.issuer, payload.jti, keepUntil],
+    );
+    if (fresh.length === 0) refuseLogout('this logout token was already used');
+    return { subject: payload.sub as string, sessionId: sid, jti: payload.jti as string };
+  }
+
   return {
+    verifyLogoutToken,
+
+    async logout(name, logoutToken) {
+      const claims = await verifyLogoutToken(name, logoutToken);
+      const rows = await opts.db.query<{ user_id: string }>(
+        `SELECT user_id::text AS user_id FROM identity.oauth_identities
+          WHERE realm = $1 AND provider = $2 AND subject = $3`,
+        [opts.realm ?? '', name, claims.subject],
+      );
+      let revoked = 0;
+      for (const { user_id } of rows) {
+        revoked += await revokeAllSessions(opts.db, user_id, undefined, {}, clock(), 'issuer_logout');
+      }
+      return { claims, userIds: rows.map((r) => r.user_id), revoked };
+    },
+
+    async sweep() {
+      const gone = await opts.db.query('DELETE FROM identity.oidc_logout_jtis WHERE expires_at < $1 RETURNING 1', [
+        clock(),
+      ]);
+      return { logoutJtis: gone.length };
+    },
+
     async begin(name) {
       const p = providerConfig(name);
       const config = await discover(name);

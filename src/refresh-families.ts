@@ -30,7 +30,10 @@ export type FamilyRevocationReason =
   /** The account is closing, or no longer exists. */
   | 'account'
   /** The client lost the right to hold refresh tokens. */
-  | 'client';
+  | 'client'
+  /** An issuer this app signs in against sent a back-channel logout for the
+   *  person (identity-kit/oidc `logout`). */
+  | 'issuer_logout';
 
 export interface RevokedFamily {
   id: string;
@@ -84,14 +87,22 @@ export async function revokeFamilies(
 }
 
 /**
- * The core's hook: every refresh family a user has, gone. Called wherever the
- * core revokes every session. Safe on a database without the provider's
- * tables, where it does nothing. Records one `device_session_revoked` event
- * when anything was revoked. Returns how many.
+ * The core's hook: every sign-in a user holds at the issuer's clients, ended.
+ * Called wherever the core revokes every session. Safe on a database without
+ * the provider's tables, where it does nothing. Returns how many refresh
+ * families it revoked.
  *
- * Pass the transaction's executor when the change that caused this is
- * transactional, so a new password and the end of the old sign-ins commit
- * together.
+ * Three things, in the caller's transaction when it has one, so a new password
+ * and the end of the old sign-ins commit together:
+ *
+ *   - every refresh family (a phone or desktop app's sign-in), with its access
+ *     tokens; one `device_session_revoked` event when any went;
+ *   - the access tokens a web sign-in was given for `userinfo`, which belong to
+ *     no family and would otherwise answer for their remaining five minutes;
+ *   - with sql/013_oidc_backchannel.sql, a back-channel logout notice queued
+ *     for every client the person signed in to that has a
+ *     `backchannelLogoutUri`, for `deliverLogouts` to send. A consuming app
+ *     keeps its own session, and this is the only way it hears.
  */
 export async function revokeUserRefreshFamilies(
   db: SqlExecutor,
@@ -100,10 +111,12 @@ export async function revokeUserRefreshFamilies(
   now?: Date,
   meta: SessionMeta = {},
 ): Promise<number> {
-  const present = await db.query<{ ok: string | null }>(
-    `SELECT to_regclass('identity.oidc_refresh_families')::text AS ok`,
+  const present = await db.query<{ families: string | null; logouts: string | null }>(
+    `SELECT to_regclass('identity.oidc_refresh_families')::text AS families,
+            to_regclass('identity.oidc_logout_deliveries')::text AS logouts`,
   );
-  if (present[0]?.ok == null) return 0;
+  const tables = present[0];
+  if (tables?.families == null) return 0;
   const gone = await revokeFamilies(db, { userId }, reason, now);
   if (gone.length > 0) {
     await recordEvent(db, {
@@ -114,5 +127,33 @@ export async function revokeUserRefreshFamilies(
       metadata: { count: gone.length, reason },
     });
   }
+  await db.query('DELETE FROM identity.oidc_access_tokens WHERE user_id = $1 AND family_id IS NULL', [userId]);
+  if (tables.logouts != null) await queueLogouts(db, userId, reason, now);
   return gone.length;
+}
+
+/**
+ * Queue a back-channel logout for each client the person is signed in to, and
+ * forget that they are: their next sign-in there records it again. A notice
+ * already pending for the same person and client is left as it is.
+ */
+export async function queueLogouts(
+  db: SqlExecutor,
+  userId: UserId,
+  reason: FamilyRevocationReason,
+  now?: Date,
+): Promise<number> {
+  const rows = await db.query<{ id: string }>(
+    `WITH signed_in AS (
+       DELETE FROM identity.oidc_client_users WHERE user_id = $1 RETURNING client_id
+     )
+     INSERT INTO identity.oidc_logout_deliveries (client_id, user_id, reason, created_at, next_attempt_at)
+     SELECT s.client_id, $1, $2, COALESCE($3::timestamptz, now()), COALESCE($3::timestamptz, now())
+       FROM signed_in s JOIN identity.oidc_clients c ON c.client_id = s.client_id
+      WHERE c.backchannel_logout_uri IS NOT NULL AND c.disabled_at IS NULL
+     ON CONFLICT (client_id, user_id) WHERE delivered_at IS NULL AND abandoned_at IS NULL DO NOTHING
+     RETURNING id::text AS id`,
+    [userId, reason, now ?? null],
+  );
+  return rows.length;
 }
