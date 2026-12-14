@@ -7,6 +7,8 @@ import assert from 'node:assert/strict';
 import { after, describe, it } from 'node:test';
 
 import {
+  addressBucket,
+  addressKey,
   createIdentity,
   createMemoryRateLimiter,
   createPgRateLimiter,
@@ -16,6 +18,7 @@ import {
   type RateLimiter,
 } from '../src/index.ts';
 import { createMfa } from '../src/mfa.ts';
+import { ruleFor, withDefaults } from '../src/ratelimit.ts';
 import { type Harness, one, SKIP_REASON, setupDatabase, testConfig, testTotpKey, tokenFrom } from './harness.ts';
 
 const harness = await setupDatabase();
@@ -57,6 +60,28 @@ describe('rate limiter (memory)', () => {
     // keys are independent, and the action prefix picks the rule
     assert.equal((await rl.hit('x:other')).allowed, true);
     assert.equal(DEFAULT_RATE_LIMITS.login.limit, 10);
+  });
+
+  it('counts an IPv6 client by its /64, an IPv4-mapped one as IPv4, and never lets an odd value escape', () => {
+    assert.equal(addressBucket('203.0.113.7'), '203.0.113.7');
+    // One subscriber, any number of addresses: one bucket.
+    assert.equal(addressBucket('2001:db8:1:2:3:4:5:6'), '2001:db8:1:2::/64');
+    assert.equal(addressBucket('2001:DB8:1:2::9'), '2001:db8:1:2::/64');
+    assert.equal(addressBucket('[2001:db8:1:2:ffff:ffff:ffff:ffff]'), '2001:db8:1:2::/64');
+    assert.equal(addressBucket('2001:db8:0001:0002::9'), '2001:db8:1:2::/64');
+    assert.notEqual(addressBucket('2001:db8:1:3::9'), addressBucket('2001:db8:1:2::9'));
+    assert.equal(addressBucket('2001:db8::1'), '2001:db8:0:0::/64');
+    assert.equal(addressBucket('fe80::1%en0'), 'fe80:0:0:0::/64');
+    assert.equal(addressBucket('::ffff:203.0.113.7'), '203.0.113.7');
+    // Not an address: used as it came, so it shares a bucket instead of having none.
+    assert.equal(addressBucket('garbage:zz'), 'garbage:zz');
+    assert.equal(addressBucket('1:2:3:4:5:6:7'), '1:2:3:4:5:6:7');
+
+    assert.equal(addressKey('login_address', '2001:db8:1:2::9'), 'login_address:2001:db8:1:2::/64');
+    assert.equal(addressKey('login_address', null), null);
+    assert.equal(addressKey('login_address', '  '), null);
+    // The rule is picked by what comes before the FIRST colon, IPv6 or not.
+    assert.deepEqual(ruleFor(withDefaults(), 'login_address:2001:db8:1:2::/64'), DEFAULT_RATE_LIMITS.login_address);
   });
 
   it('honours cost, and refuses a cost above capacity outright', async () => {
@@ -142,6 +167,84 @@ describe('rate limiter (postgres) and the guarded paths', { skip: harness === nu
       { ipAddress: '10.0.0.10' },
     );
     assert.equal(other.kind, 'session');
+  });
+
+  it('one address is metered across every account it names: no spraying, no mailing strangers', async () => {
+    // Per-account budgets alone give every new email a new bucket, so one
+    // address could try passwords against, or send the reset mail to, any
+    // number of accounts. The _address budgets are one bucket per client.
+    const tight = { limit: 3, windowMs: 60_000 };
+    const rl = createMemoryRateLimiter({
+      rules: {
+        login_address: tight,
+        password_reset_address: tight,
+        signup_address: tight,
+        verification_resend_address: tight,
+      },
+    });
+    const id = withLimiter(rl);
+    const meta = { ipAddress: '2001:db8:aa:bb::1' };
+    for (const n of [1, 2, 3]) await id.login({ email: `spray-${n}@example.com`, password: 'Winter2026!' }, meta);
+    // A fourth account, and a different address in the same /64.
+    await assert.rejects(
+      () =>
+        id.login({ email: 'spray-4@example.com', password: 'Winter2026!' }, { ipAddress: '2001:db8:aa:bb:ffff::2' }),
+      (e) =>
+        isLimited(e) &&
+        IdentityError.hasCode(e, 'rate_limited') &&
+        e.failure.key === 'login_address:2001:db8:aa:bb::/64',
+    );
+    // Another network is not affected, and neither is a caller who passes no address.
+    assert.equal(
+      (await id.login({ email: 'spray-4@example.com', password: 'x' }, { ipAddress: '2001:db8:aa:cc::1' })).kind,
+      'failed',
+    );
+    assert.equal((await id.login({ email: 'spray-4@example.com', password: 'x' })).kind, 'failed');
+
+    h.mail.clear();
+    for (const n of [1, 2, 3])
+      await id.requestPasswordReset(`stranger-${n}@example.com`, { ipAddress: '198.51.100.4' });
+    const sent = h.mail.sent.length;
+    await assert.rejects(
+      () => id.requestPasswordReset('stranger-4@example.com', { ipAddress: '198.51.100.4' }),
+      isLimited,
+    );
+    assert.equal(h.mail.sent.length, sent, 'the limited request mailed nobody');
+
+    for (const n of [1, 2, 3]) await id.resendVerification(`resend-${n}@example.com`, { ipAddress: '198.51.100.5' });
+    await assert.rejects(() => id.resendVerification('resend-4@example.com', { ipAddress: '198.51.100.5' }), isLimited);
+
+    for (const n of [1, 2, 3]) {
+      await id.signup({ email: `many-${n}@example.com`, password: 'correct horse battery', ipAddress: '198.51.100.6' });
+    }
+    await assert.rejects(
+      () => id.signup({ email: 'many-4@example.com', password: 'correct horse battery', ipAddress: '198.51.100.6' }),
+      isLimited,
+    );
+  });
+
+  it('changePassword meters guesses at the current password, per account', async () => {
+    const rl = createMemoryRateLimiter({ rules: { password_check: { limit: 3, windowMs: 60_000 } } });
+    const id = withLimiter(rl);
+    h.mail.clear();
+    await id.signup({ email: 'rl-guess@example.com', password: 'correct horse battery' });
+    await id.verifyEmail(tokenFrom(h.mail.first('rl-guess@example.com').body));
+    const session = await id.login({ email: 'rl-guess@example.com', password: 'correct horse battery' });
+    assert.equal(session.kind, 'session');
+    const userId = one(
+      await h.db.query<{ id: string }>('SELECT id FROM identity.users WHERE email = $1', ['rl-guess@example.com']),
+    ).id;
+    const guess = (current: string) => id.changePassword(userId, current, 'another long passphrase');
+    for (const wrong of ['guess one', 'guess two', 'guess three']) {
+      await assert.rejects(
+        () => guess(wrong),
+        (e) => IdentityError.hasCode(e, 'bad_credentials'),
+      );
+    }
+    // The fourth is refused before the hash is looked at: even the right one.
+    await assert.rejects(() => guess('correct horse battery'), isLimited);
+    const still = await id.login({ email: 'rl-guess@example.com', password: 'correct horse battery' });
+    assert.equal(still.kind, 'session', 'the password was not changed by a limited attempt');
   });
 
   it('password reset request and verification resend are limited per address', async () => {

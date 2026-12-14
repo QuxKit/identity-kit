@@ -196,6 +196,20 @@ export function createOidc(opts: OidcOptions): Oidc {
         // `execute` runs against the discovery request; the token exchange needs
         // the same flags set on the Configuration it later uses.
         for (const apply of execute) apply(config);
+        // The token request's redirect_uri is the CONFIGURED one, always (#27).
+        // openid-client derives it from the callback URL the host hands to
+        // complete(), and a host behind a proxy hands over its bind address
+        // (http://0.0.0.0:8080/...): a redirect_uri the issuer never minted a
+        // code for, refused with a bare invalid_grant. It is also the wrong
+        // way round for a check: what was registered should be what is sent,
+        // not whatever the request claimed to be. The library's own answer
+        // is this hook; the callback URL is left to carry the code and state.
+        config[oauth.customFetch] = (url, options) => {
+          if (options.body instanceof URLSearchParams && options.body.get('grant_type') === 'authorization_code') {
+            options.body.set('redirect_uri', p.redirectUri);
+          }
+          return fetch(url, options as RequestInit);
+        };
         return config;
       });
       configs.set(name, c);

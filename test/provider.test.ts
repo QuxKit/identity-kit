@@ -13,6 +13,7 @@ import * as jose from 'jose';
 import { IdentityError } from '../src/errors.ts';
 import { createIdentity } from '../src/instance.ts';
 import { createOidcIssuer, type OidcIssuer } from '../src/provider.ts';
+import { revokeAllSessions } from '../src/sessions.ts';
 import type { SqlExecutor } from '../src/types.ts';
 import { MailCollector, SKIP_REASON, setupDatabase, testConfig } from './harness.ts';
 
@@ -201,6 +202,26 @@ describe('redeeming it', { skip }, () => {
     };
     await issuer.token(once);
     await assert.rejects(() => issuer.token(once), /already used/);
+  });
+
+  it('a code not yet redeemed dies with everything else when the person is signed out everywhere', async () => {
+    // It used to survive: redeemed in the minute after a password reset, it
+    // bought a new sign-in that the reset had been meant to end.
+    const v = verifier();
+    const code = await mint(v);
+    await revokeAllSessions(harness?.db as SqlExecutor, userId);
+    await assert.rejects(
+      () =>
+        issuer.token({
+          grantType: 'authorization_code',
+          code,
+          redirectUri: 'https://quxkit.test/api/auth/callback',
+          clientId: 'portal',
+          clientSecret: 'a-confidential-secret',
+          codeVerifier: v,
+        }),
+      /unknown, already used, or expired/,
+    );
   });
 
   it('refuses a verifier that does not match the challenge', async () => {

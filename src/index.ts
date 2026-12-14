@@ -31,13 +31,21 @@ export { createIdentity } from './instance.ts';
 export type { Mailer } from './mail.ts';
 export { createMailer } from './mail.ts';
 export type {
+  AddressAction,
   RateLimitAction,
   RateLimitDecision,
   RateLimiter,
   RateLimitRule,
   RateLimitRules,
 } from './ratelimit.ts';
-export { createMemoryRateLimiter, createPgRateLimiter, DEFAULT_RATE_LIMITS, limiterKey } from './ratelimit.ts';
+export {
+  addressBucket,
+  addressKey,
+  createMemoryRateLimiter,
+  createPgRateLimiter,
+  DEFAULT_RATE_LIMITS,
+  limiterKey,
+} from './ratelimit.ts';
 export { DEFAULT_REALM, realmOf, realmSubject } from './realm.ts';
 export { assertRegistrationAllowed, registrationPolicy } from './registration.ts';
 export type { LoginMethod } from './session-login.ts';

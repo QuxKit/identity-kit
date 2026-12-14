@@ -99,6 +99,7 @@ export async function setupDatabase(): Promise<Harness | null> {
     '012_oidc_refresh.sql',
     '013_oidc_backchannel.sql',
     '014_oidc_logout_receive.sql',
+    '015_suspension.sql',
   ]) {
     await pool.query(await readFile(fileURLToPath(new URL(`../sql/${f}`, import.meta.url)), 'utf8'));
   }

@@ -19,6 +19,7 @@ import { randomBytes } from 'node:crypto';
 import { base32, crc32 } from './encoding.ts';
 import { IdentityError } from './errors.ts';
 import { recordEvent } from './events.ts';
+import { mayAct } from './standing.ts';
 import { sha256 } from './tokens.ts';
 import type { Clock, SessionMeta, SqlExecutor } from './types.ts';
 
@@ -287,7 +288,16 @@ export function createApiKeys(opts: ApiKeysOptions): ApiKeys {
         revoked_at: Date | null;
         last_used_at: Date | null;
       }>(
-        'SELECT id, owner_id, scopes, expires_at, revoked_at, last_used_at FROM identity.api_keys WHERE key_hash = $1',
+        // A key whose owner is an ACCOUNT that may not act does not resolve
+        // (src/standing.ts): a suspended person's key was otherwise a way
+        // round the suspension that needed no sign-in at all. An owner that is
+        // not a user here (a workspace id, say) matches no row and is unaffected.
+        `SELECT k.id, k.owner_id, k.scopes, k.expires_at, k.revoked_at, k.last_used_at
+           FROM identity.api_keys k
+          WHERE k.key_hash = $1
+            AND NOT EXISTS (
+              SELECT 1 FROM identity.users u
+               WHERE u.id::text = k.owner_id AND NOT (${mayAct('u')}))`,
         [sha256(presented)],
       );
       const row = rows[0];

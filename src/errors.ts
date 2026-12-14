@@ -28,6 +28,11 @@ export type IdentityFailure =
   /** The action needs a fresh credential proof — a password, or a session that
    *  authenticated within `reauthWindowMs` — and did not get one. */
   | { code: 'reauth_required' }
+  /** The account exists and the credential may be right, but it may not act:
+   *  the host suspended it, or its deletion is pending. Thrown where a session
+   *  is created. The password door answers a generic failure instead, so this
+   *  is only ever seen by someone who has already proved a credential. */
+  | { code: 'account_unavailable'; reason: 'suspended' | 'deletion_pending' }
   /** A construction-time misconfiguration (a malformed key, a bad prefix). */
   | { code: 'invalid_config'; reason: string }
   /** Registration is closed, or the `registration` policy refused this attempt.
@@ -100,6 +105,10 @@ function describe(failure: IdentityFailure): string {
       return 'This action requires recent authentication.';
     case 'invalid_config':
       return failure.reason;
+    case 'account_unavailable':
+      return failure.reason === 'suspended'
+        ? 'This account has been suspended.'
+        : 'This account is scheduled for deletion.';
     // Written by the host for the person who tried, so the reason IS the message.
     case 'registration_closed':
       return failure.reason;

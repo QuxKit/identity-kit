@@ -29,6 +29,7 @@
 
 import { realmOf } from './realm.ts';
 import { registrationPolicy } from './registration.ts';
+import { unavailable } from './standing.ts';
 import type { RegistrationSetting, SqlExecutor } from './types.ts';
 
 export interface ProviderClaims {
@@ -52,6 +53,10 @@ export type LinkResult =
   /** The provider returned no email; this schema cannot create a user without
    *  one. Request the `email` scope. */
   | { kind: 'no_email' }
+  /** The identity belongs to an account that may not act: the host suspended
+   *  it, or its deletion is pending (src/standing.ts). Nothing is linked. The
+   *  provider has just vouched for the person, so the host may say why. */
+  | { kind: 'unavailable'; reason: 'suspended' | 'deletion_pending' }
   /** No account exists for this identity and `registration` refused to create
    *  one. Only ever returned for a would-be NEW user: an existing account signs
    *  in through the branches above whatever registration says. */
@@ -85,23 +90,42 @@ export async function linkOrCreate(
   // 1. Already linked — the only path that needs no email reasoning at all.
   // The user's own realm is checked too, not only the link's, so a link row
   // can never carry anyone across.
-  const linked = await db.query<{ user_id: string }>(
-    `SELECT o.user_id FROM identity.oauth_identities o JOIN identity.users u ON u.id = o.user_id
+  const linked = await db.query<{ user_id: string; suspended_at: Date | null; deletion_requested_at: Date | null }>(
+    `SELECT o.user_id, u.suspended_at, u.deletion_requested_at
+       FROM identity.oauth_identities o JOIN identity.users u ON u.id = o.user_id
       WHERE o.realm = $1 AND o.provider = $2 AND o.subject = $3 AND u.realm = $1`,
     [realm, claims.provider, claims.subject],
   );
-  if (linked[0]) return { kind: 'ok', userId: linked[0].user_id, isNewUser: false };
+  if (linked[0]) {
+    // The social door reads the same rule as every other (src/standing.ts). It
+    // used to answer `ok` for a suspended or closing account, and a host that
+    // went on to make a session had signed that account back in.
+    const reason = unavailable(linked[0]);
+    if (reason) return { kind: 'unavailable', reason };
+    return { kind: 'ok', userId: linked[0].user_id, isNewUser: false };
+  }
 
   if (!claims.email) return { kind: 'no_email' };
   const email = normalise(claims.email);
 
-  const local = await db.query<{ id: string; email_verified_at: Date | null }>(
-    'SELECT id, email_verified_at FROM identity.users WHERE realm = $1 AND email = $2',
+  const local = await db.query<{
+    id: string;
+    email_verified_at: Date | null;
+    suspended_at: Date | null;
+    deletion_requested_at: Date | null;
+  }>(
+    `SELECT id, email_verified_at, suspended_at, deletion_requested_at
+       FROM identity.users WHERE realm = $1 AND email = $2`,
     [realm, email],
   );
   const existing = local[0];
 
   if (existing) {
+    // Said only where rule 2 would have linked: both sides verified the
+    // address, so the caller is the account's owner and learns nothing new.
+    // Otherwise the answer stays `conflict`, which says no more than before.
+    const reason = unavailable(existing);
+    if (reason && claims.emailVerified && existing.email_verified_at) return { kind: 'unavailable', reason };
     // 2. Link only when BOTH sides verified the address. Never otherwise.
     if (claims.emailVerified && existing.email_verified_at) {
       await db.query(

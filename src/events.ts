@@ -33,7 +33,10 @@ export type SecurityEventKind =
   | 'api_key_rolled'
   | 'passkey_registered'
   | 'passkey_removed'
-  | 'magic_link_used';
+  | 'magic_link_used'
+  /** The host suspended, or reinstated, the account. `metadata.reason` is the host's. */
+  | 'account_suspended'
+  | 'account_unsuspended';
 
 export interface SecurityEvent {
   /** Monotonic within the table; a string because it is a bigint. */

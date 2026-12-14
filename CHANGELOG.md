@@ -6,7 +6,92 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Upgrading (December 2026 hardening)
+
+Three things a host has to do, or check, before taking this build:
+
+1. **Apply `sql/015_suspension.sql`.** It is required: sessions, API keys and
+   the provider read `users.suspended_at`, and without the column they fail.
+2. **Send `Content-Type: application/json`** on every POST to the routes. A
+   text body without it is now answered 415 (see Security below). A host
+   that parses the body itself (Express `json()`) is unaffected.
+3. **`linkOrCreate` has a new outcome, `{ kind: 'unavailable' }`**, and
+   `createSession` can throw `account_unavailable`. A social callback that
+   handled the named kinds and then assumed `ok` will not compile until it
+   handles this one, which is the point: that callback used to sign a
+   closing account back in.
+
+If you set `trustProxy: true` on `nodeListener`, the client address is now the
+LAST `X-Forwarded-For` entry (the one your proxy wrote). With more than one
+proxy of your own in front, pass their number.
+
+### Security
+
+- **Beginning TOTP enrolment no longer switches off a factor that is in use.**
+  `beginTotpEnrolment` reset `confirmed_at` on its upsert, so one call on an
+  enrolled account (needing only a ten-minute-old session, not the password)
+  removed its second factor with no event and no mail. It now refuses
+  (`invalid_state`); `removeTotp` is how a factor comes off.
+  `confirmTotpEnrolment` refuses a factor already confirmed.
+- **A suspended or closing account is stopped at every door**, not only the
+  ones that remembered to check (see `identity.suspend` under Added).
+- **A text body must say it is JSON.** `routes().handle` parsed any text body.
+  A cross-site HTML form could post a login that signed the visitor in as the
+  attacker, or, from a sibling subdomain, drive any signed-in POST.
+- **`trustProxy` trusted the caller.** `nodeListener` took the first
+  `X-Forwarded-For` entry, which is whatever the client sent: a fresh
+  rate-limit bucket for every request and a forged address in the security log.
+  New export `forwardedClient(header, trustedProxies)`.
+- **One address, many accounts.** Every limit was keyed on email + address, so
+  each new email was a new bucket: one address could try ten passwords against
+  every account, or have the reset mail sent to any number of strangers. A
+  second budget per client address now runs in front (`signup_address`,
+  `login_address`, `password_reset_address`, `verification_resend_address`,
+  `magic_link_address`); IPv6 is counted by /64 (`addressBucket`).
+- **Guesses at the current password are metered** (`password_check`, 10 per
+  15 minutes per account) in `changePassword`.
+- **Single-use means once, under concurrency.** A reset link, a magic link, a
+  TOTP code, a recovery code and the five-guess bound on a pending login were
+  each read and then written; requests arriving together all succeeded. Each is
+  now decided by one statement.
+- **Links mailed before a password change die with it**: outstanding reset
+  links, magic links and logins waiting on a second factor are ended when the
+  password is changed or reset. Unredeemed authorization codes are deleted when
+  a person's sessions are all revoked.
+- **A passkey's signature is verified before its counter is judged.** The
+  counter check ran first, on unsigned bytes: a credential id was enough to
+  learn the stored counter and to write a "cloned authenticator" entry into
+  the owner's log.
+- **A link made on an unproven address ends when the address is proved.**
+  `linkOrCreate` creates an account for a provider's unverified address; that
+  link used to survive the real owner verifying or resetting.
+- **OIDC `redirect_uri` (issue 27).** The token request carries the configured
+  `redirectUri`, not one derived from the callback URL the host passes.
+
 ### Added
+
+- **`identity.suspend(userId, reason?)` / `identity.unsuspend(userId)`**
+  (`sql/015_suspension.sql`, **required**). The only way to stop an account used
+  to be `locked_until`, the wrong-password backoff, which a reset link cleared
+  and which social sign-in and API keys never read. A suspension ends every
+  session and every app's sign-in, and until it is lifted the account cannot
+  sign in by any door, hold a session, resolve an API key it owns, or be issued
+  tokens by the provider. A password reset does not lift it. Nothing is deleted.
+  Events `account_suspended` / `account_unsuspended`; error code
+  `account_unavailable` (HTTP 403); `LinkResult` kind `unavailable`.
+  `src/standing.ts` is the one rule, and a pending deletion is held to it too.
+- Rate-limit rule names `password_check` and the five `*_address` budgets;
+  exports `addressBucket`, `addressKey`, `AddressAction`, `forwardedClient`.
+
+### Changed
+
+- Dependencies: jose 6.3.1, @simplewebauthn/server 14.2.0, openid-client 6.9.1,
+  @node-rs/argon2 2.2.2, otpauth 9.6.0 (ranges raised to match); Biome 2.6.11
+  and @types/node 26.6.12 for development. `pnpm audit` is clean: the eight
+  advisories it reported were all under the coverage tool (c8) and are
+  overridden in `pnpm-workspace.yaml`.
+
+### Added (earlier, unreleased)
 
 - **Back-channel logout** (OpenID Connect Back-Channel Logout 1.0; issue #47).
   A web app that signs in against the issuer keeps its own session, and until

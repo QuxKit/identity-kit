@@ -258,6 +258,22 @@ describe('identity-kit/passkeys', { skip: harness === null ? SKIP_REASON : false
     const evs = await listEvents(h.db, userId);
     assert.equal(evs[0]?.kind, 'login_failed');
     assert.equal(evs[0]?.metadata.reason, 'passkey_counter_regression');
+    // An assertion nobody signed is not a clone and is not told anything: the
+    // counter used to be judged first, on unsigned bytes, so knowing a
+    // credential id was enough to learn its stored counter and to write a
+    // "cloned authenticator" line into its owner's security log.
+    const signed = auth.get(await passkeys.authenticateBegin({ now: T0 }), { counter: 0 });
+    const forged = {
+      ...signed,
+      response: { ...signed.response, signature: Buffer.from('not a signature').toString('base64url') },
+    };
+    const before = (await listEvents(h.db, userId)).filter(
+      (e) => e.metadata.reason === 'passkey_counter_regression',
+    ).length;
+    assert.deepEqual(await passkeys.authenticateFinish(forged, meta, T0), { kind: 'failed' });
+    const after = await listEvents(h.db, userId);
+    assert.equal(after.filter((e) => e.metadata.reason === 'passkey_counter_regression').length, before);
+    assert.equal(after[0]?.metadata.reason, 'passkey_verification_failed');
     // the credential is still there and a properly advancing one still works
     assert.equal((await passkeys.list(userId)).length, 1);
     const ok = await passkeys.authenticateFinish(

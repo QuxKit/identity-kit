@@ -128,6 +128,10 @@ export async function revokeUserRefreshFamilies(
     });
   }
   await db.query('DELETE FROM identity.oidc_access_tokens WHERE user_id = $1 AND family_id IS NULL', [userId]);
+  // An authorization code not yet redeemed is a sign-in still in flight. Left
+  // alone it could be redeemed in the minute AFTER everything was revoked, for
+  // a new family that nothing would then end.
+  await db.query('DELETE FROM identity.oidc_codes WHERE user_id = $1', [userId]);
   if (tables.logouts != null) await queueLogouts(db, userId, reason, now);
   return gone.length;
 }

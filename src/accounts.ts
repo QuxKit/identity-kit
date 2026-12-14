@@ -11,12 +11,12 @@ import { type Credentials, passwordProblemAsync } from './credentials.ts';
 import { IdentityError } from './errors.ts';
 import { deleteEventsFor, recordEvent } from './events.ts';
 import type { Mailer } from './mail.ts';
-import { limiterKey, type RateLimiter } from './ratelimit.ts';
+import { type AddressAction, addressKey, limiterKey, type RateLimiter } from './ratelimit.ts';
 import { realmOf, realmSubject } from './realm.ts';
 import { revokeUserRefreshFamilies } from './refresh-families.ts';
 import { assertRegistrationAllowed } from './registration.ts';
 import { finishLogin } from './session-login.ts';
-import { revokeAllSessions, rotateSession } from './sessions.ts';
+import { dropOutstandingLinks, revokeAllSessions, rotateSession } from './sessions.ts';
 import { expiresIn, issueToken, sha256 } from './tokens.ts';
 import type {
   Clock,
@@ -87,6 +87,18 @@ export interface Accounts {
     now?: Date,
     meta?: SessionMeta,
   ): Promise<PasswordChanged>;
+  /**
+   * Stop an account, whatever credential it holds: every session and every
+   * app's sign-in ends now, and until `unsuspend` it cannot sign in by any
+   * door, resolve an API key it owns, or be issued tokens by the provider.
+   * A password reset does not lift it. Nothing is deleted, so lifting it
+   * restores the account as it was (signed out). `reason` is kept for the
+   * operator and recorded on the `account_suspended` event; the person is
+   * not told. Idempotent: suspending twice keeps the first time and reason.
+   */
+  suspend(userId: UserId, reason?: string, now?: Date, meta?: SessionMeta): Promise<void>;
+  /** Lift a suspension. The person signs in again the usual way. A no-op when not suspended. */
+  unsuspend(userId: UserId, now?: Date, meta?: SessionMeta): Promise<void>;
   requestDeletion(userId: UserId, now?: Date): Promise<void>;
   cancelDeletion(token: string, now?: Date): Promise<boolean>;
   purgeUnverified(now?: Date): Promise<number>;
@@ -100,6 +112,7 @@ interface UserRow {
   pepper_version: number;
   email_verified_at: Date | null;
   deletion_requested_at: Date | null;
+  suspended_at: Date | null;
   failed_logins: number;
   locked_until: Date | null;
 }
@@ -115,7 +128,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
   const findByEmail = async (email: string): Promise<UserRow | null> => {
     const rows = await db.query<UserRow>(
       `SELECT id, email, password_hash, pepper_version, email_verified_at,
-              deletion_requested_at, failed_logins, locked_until
+              deletion_requested_at, suspended_at, failed_logins, locked_until
          FROM identity.users WHERE realm = $1 AND email = $2`,
       [realm, email],
     );
@@ -152,6 +165,39 @@ export function createAccounts(deps: AccountsDeps): Accounts {
     if (!deps.rateLimiter) return;
     const decision = await deps.rateLimiter.hit(key);
     if (!decision.allowed) throw new IdentityError({ code: 'rate_limited', retryAfterMs: decision.retryAfterMs, key });
+  };
+
+  /** The per-address budget, asked before the per-account one so a limited address spends nothing else. */
+  const limitAddress = async (action: AddressAction, address: string | null | undefined): Promise<void> => {
+    const key = addressKey(action, address);
+    if (key) await limit(key);
+  };
+
+  /**
+   * The moment an address is first PROVED, by its verification link or a
+   * reset link: whatever was attached to the account before that was attached
+   * by someone who had not proved it. linkOrCreate makes an account, and a
+   * session, for a provider's UNVERIFIED address, so a stranger could sign in
+   * as victim@corp.example before the victim had an account; when the victim
+   * then signed up and verified or reset, that stranger's link was still
+   * there, and "already linked" signed them into the now-verified account for
+   * good. So, before the address is marked verified, the links and sessions
+   * made while it was not are ended. A no-op for an address already verified.
+   */
+  const dropUnprovenAccess = async (tx: SqlExecutor, userId: UserId, now: Date, linksOnly = false): Promise<void> => {
+    const rows = await tx.query<{ unproven: boolean }>(
+      'SELECT email_verified_at IS NULL AS unproven FROM identity.users WHERE id = $1 FOR UPDATE',
+      [userId],
+    );
+    if (!rows[0]?.unproven) return;
+    const present = await tx.query<{ links: string | null }>(
+      `SELECT to_regclass('identity.oauth_identities')::text AS links`,
+    );
+    if (present[0]?.links != null) await tx.query('DELETE FROM identity.oauth_identities WHERE user_id = $1', [userId]);
+    // A reset ends every session and sign-in itself, under its own reason.
+    if (linksOnly) return;
+    await tx.query('DELETE FROM identity.sessions WHERE user_id = $1', [userId]);
+    await revokeUserRefreshFamilies(tx, userId, 'account', now);
   };
 
   // Incremented in place and read back, never read-then-written: two wrong
@@ -203,6 +249,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       const problem = await passwordProblemAsync(config, input.password);
       if (problem) throw new IdentityError({ code: 'weak_password', reason: problem });
 
+      await limitAddress('signup_address', input.ipAddress);
       await limit(limiterKey('signup', subject(email), input.ipAddress));
 
       const existing = await findByEmail(email);
@@ -253,6 +300,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
           await tx.query('DELETE FROM identity.sessions WHERE user_id = $1', [row.user_id]);
           await revokeUserRefreshFamilies(tx, row.user_id, 'email_changed', now);
         } else {
+          await dropUnprovenAccess(tx, row.user_id, now);
           await tx.query('UPDATE identity.users SET email_verified_at = $2 WHERE id = $1', [row.user_id, now]);
         }
         return true;
@@ -270,6 +318,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       const email = normaliseEmail(input.email);
       // Address + IP together: neither a distant attacker locking one victim
       // out, nor one IP spraying many accounts, gets an unmetered budget.
+      await limitAddress('login_address', meta.ipAddress);
       await limit(limiterKey('login', subject(email), meta.ipAddress));
       const user = await findByEmail(email);
 
@@ -297,9 +346,11 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       // After the password check and returning the same generic failure: an
       // unverified or deletion-pending account must not be distinguishable from
       // a wrong password by anyone who does not already know it.
-      if (!user.email_verified_at || user.deletion_requested_at) {
+      // A suspended account is one of these too (src/standing.ts): the same
+      // generic failure, so the password door says nothing about it either.
+      if (!user.email_verified_at || user.deletion_requested_at || user.suspended_at) {
         await clearFailures(user.id);
-        await failed(user.deletion_requested_at ? 'deletion_pending' : 'unverified');
+        await failed(user.suspended_at ? 'suspended' : user.deletion_requested_at ? 'deletion_pending' : 'unverified');
         return { kind: 'failed' };
       }
 
@@ -333,6 +384,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
      */
     async resendVerification(rawEmail, meta = {}) {
       const email = normaliseEmail(rawEmail);
+      await limitAddress('verification_resend_address', meta.ipAddress);
       await limit(limiterKey('verification_resend', subject(email), meta.ipAddress));
       const user = await findByEmail(email);
       // Only an unverified account gets a link, and only at its own address; a
@@ -346,6 +398,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
 
     async requestPasswordReset(rawEmail, meta = {}) {
       const email = normaliseEmail(rawEmail);
+      await limitAddress('password_reset_address', meta.ipAddress);
       await limit(limiterKey('password_reset', subject(email), meta.ipAddress));
       const user = await findByEmail(email);
       if (!user) {
@@ -378,23 +431,27 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       const outcome = await db.transaction<
         { kind: 'invalid' } | { kind: 'weak'; message: string } | { kind: 'ok'; email: string }
       >(async (tx) => {
+        // Burned first, and burned by the statement that finds it: the
+        // alternative "burned only on failures we recognise" grows an exception
+        // that leaves the token live, and a SELECT followed by a DELETE let two
+        // requests carrying the same link both read it and both set a password.
+        // The second DELETE now waits on the first and finds nothing.
         const rows = await tx.query<{ user_id: string; expires_at: Date }>(
-          `SELECT user_id, expires_at FROM identity.password_reset_tokens
-            WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)`,
+          `DELETE FROM identity.password_reset_tokens
+            WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)
+            RETURNING user_id, expires_at`,
           [tokenHash, realm],
         );
         const row = rows[0];
         if (!row) return { kind: 'invalid' };
-
-        // Burned first — the alternative "burned only on failures we recognise"
-        // grows an exception that leaves the token live.
-        await tx.query('DELETE FROM identity.password_reset_tokens WHERE user_id = $1', [row.user_id]);
         if (row.expires_at <= now) return { kind: 'invalid' };
 
         const problem = await passwordProblemAsync(config, newPassword);
         if (problem) return { kind: 'weak', message: problem };
 
         const passwordHash = await credentials.hashPassword(newPassword);
+        // A reset proves the address, so it is a first verification too.
+        await dropUnprovenAccess(tx, row.user_id, now, true);
         const updated = await tx.query<{ email: string }>(
           `UPDATE identity.users
               SET password_hash = $2, pepper_version = $3, failed_logins = 0,
@@ -403,6 +460,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
           [row.user_id, passwordHash, config.pepperVersion, now],
         );
         await tx.query('DELETE FROM identity.sessions WHERE user_id = $1', [row.user_id]);
+        await dropOutstandingLinks(tx, row.user_id);
         // A phone app's refresh token is a session by another name.
         await revokeUserRefreshFamilies(tx, row.user_id, 'password_reset', now, meta);
         // In the transaction: the event and the new password commit together.
@@ -434,6 +492,10 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       const user = rows[0];
       if (!user?.password_hash) throw new IdentityError({ code: 'no_password' });
 
+      // Metered per account, before the hash is checked: a signed-in session is
+      // not proof of the password, and without this a stolen cookie could guess
+      // at it as fast as argon2 allows, then change it and sign the owner out.
+      await limit(limiterKey('password_check', userId));
       const ok = await credentials.verifyPassword(user.password_hash, current, user.pepper_version);
       if (!ok) throw new IdentityError({ code: 'bad_credentials' });
 
@@ -449,6 +511,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
           config.pepperVersion,
         ]);
         await recordEvent(tx, { userId, kind: 'password_changed', meta, at: now });
+        await dropOutstandingLinks(tx, userId);
         await revokeAllSessions(tx, userId, keepSessionHash, undefined, now, 'password_changed');
         const changed: PasswordChanged = {};
         if (keepSessionHash && config.rotateSessions) {
@@ -472,6 +535,45 @@ export function createAccounts(deps: AccountsDeps): Accounts {
      * irreversible action and a favourite of an attacker covering their tracks.
      * `purgeDeleted` then hard-deletes, freeing the address for re-registration.
      */
+    async suspend(userId, reason, now = clock(), meta = {}) {
+      await db.transaction(async (tx) => {
+        const rows = await tx.query<{ changed: boolean }>(
+          `UPDATE identity.users u
+              SET suspended_at = COALESCE(u.suspended_at, $2),
+                  suspended_reason = CASE WHEN u.suspended_at IS NULL THEN $3 ELSE u.suspended_reason END
+             FROM (SELECT id, suspended_at IS NULL AS changed FROM identity.users WHERE id = $1 AND realm = $4 FOR UPDATE) was
+            WHERE u.id = was.id
+          RETURNING was.changed`,
+          [userId, now, reason ?? null, realm],
+        );
+        const row = rows[0];
+        if (!row) throw new IdentityError({ code: 'not_found', what: `user ${userId}` });
+        // Signed out everywhere, in the transaction that suspends: the same
+        // reason as a deletion request, so every app is told (back-channel).
+        // Repeated on a second call on purpose: it costs nothing and closes
+        // anything created around the first.
+        await revokeAllSessions(tx, userId, undefined, meta, now, 'account');
+        if (row.changed) {
+          await recordEvent(tx, {
+            userId,
+            kind: 'account_suspended',
+            meta,
+            at: now,
+            metadata: { reason: reason ?? null },
+          });
+        }
+      });
+    },
+
+    async unsuspend(userId, now = clock(), meta = {}) {
+      const rows = await db.query<{ id: string }>(
+        `UPDATE identity.users SET suspended_at = NULL, suspended_reason = NULL
+          WHERE id = $1 AND realm = $2 AND suspended_at IS NOT NULL RETURNING id`,
+        [userId, realm],
+      );
+      if (rows.length > 0) await recordEvent(db, { userId, kind: 'account_unsuspended', meta, at: now });
+    },
+
     async requestDeletion(userId, now = clock()) {
       const rows = await db.query<{ email: string }>(
         'UPDATE identity.users SET deletion_requested_at = $2 WHERE id = $1 RETURNING email',

@@ -18,9 +18,10 @@ import { createCredentials } from './credentials.ts';
 import { IdentityError } from './errors.ts';
 import { recordEvent } from './events.ts';
 import { createMailer, type Mailer } from './mail.ts';
-import { createPgRateLimiter, limiterKey, type RateLimiter } from './ratelimit.ts';
+import { addressKey, createPgRateLimiter, limiterKey, type RateLimiter } from './ratelimit.ts';
 import { realmOf, realmSubject } from './realm.ts';
 import { finishLogin } from './session-login.ts';
+import { unavailable } from './standing.ts';
 import { expiresIn, issueToken, sha256 } from './tokens.ts';
 import type {
   Clock,
@@ -86,16 +87,23 @@ export function createMagic(opts: MagicOptions): Magic {
   return {
     async request(input, now = clock()) {
       const email = normaliseEmail(input.email);
+      const byAddress = addressKey('magic_link_address', input.ipAddress);
+      if (byAddress) await limit(byAddress);
       await limit(limiterKey('magic_link', realmSubject(realm, email), input.ipAddress));
-      const rows = await db.query<{ id: string; deletion_requested_at: Date | null; email_verified_at: Date | null }>(
-        'SELECT id, deletion_requested_at, email_verified_at FROM identity.users WHERE realm = $1 AND email = $2',
+      const rows = await db.query<{
+        id: string;
+        deletion_requested_at: Date | null;
+        suspended_at: Date | null;
+        email_verified_at: Date | null;
+      }>(
+        'SELECT id, deletion_requested_at, suspended_at, email_verified_at FROM identity.users WHERE realm = $1 AND email = $2',
         [realm, email],
       );
       const user = rows[0];
-      // An unverified or deletion-pending account gets the unknown-address mail:
+      // An unverified, deletion-pending or suspended account gets the unknown-address mail:
       // it cannot sign in this way, and saying so more precisely would
       // distinguish it from no account.
-      if (!user || user.deletion_requested_at || !user.email_verified_at) {
+      if (!user || unavailable(user) || !user.email_verified_at) {
         await mailer.magicLinkUnknownAddress(email);
         return { accepted: true };
       }
@@ -116,25 +124,31 @@ export function createMagic(opts: MagicOptions): Magic {
       const tokenHash = sha256(input.token);
       const outcome = await db.transaction<{ kind: 'invalid' } | { kind: 'ok'; userId: UserId; email: string }>(
         async (tx) => {
+          // Burned on any use, before anything is decided, and by the statement
+          // that finds it: read-then-delete let two requests with one link both
+          // read it and both get a session.
           const rows = await tx.query<{ user_id: string; expires_at: Date }>(
-            `SELECT user_id, expires_at FROM identity.magic_link_tokens
-              WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)`,
+            `DELETE FROM identity.magic_link_tokens
+              WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)
+              RETURNING user_id, expires_at`,
             [tokenHash, realm],
           );
           const row = rows[0];
           if (!row) return { kind: 'invalid' };
-          // Burned on any use, before anything is decided.
           await tx.query('DELETE FROM identity.magic_link_tokens WHERE user_id = $1', [row.user_id]);
           if (row.expires_at <= now) return { kind: 'invalid' };
           const users = await tx.query<{
             email: string;
             deletion_requested_at: Date | null;
+            suspended_at: Date | null;
             email_verified_at: Date | null;
-          }>('SELECT email, deletion_requested_at, email_verified_at FROM identity.users WHERE id = $1', [row.user_id]);
+          }>('SELECT email, deletion_requested_at, suspended_at, email_verified_at FROM identity.users WHERE id = $1', [
+            row.user_id,
+          ]);
           const user = users[0];
           // Re-checked at consume time: the account may have changed since the
           // link was issued.
-          if (!user || user.deletion_requested_at || !user.email_verified_at) return { kind: 'invalid' };
+          if (!user || unavailable(user) || !user.email_verified_at) return { kind: 'invalid' };
           await recordEvent(tx, { userId: row.user_id, kind: 'magic_link_used', meta, at: now });
           return { kind: 'ok', userId: row.user_id, email: user.email };
         },
