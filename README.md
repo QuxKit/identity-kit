@@ -105,7 +105,7 @@ if (result.kind === 'session') setCookie(identity.sessionCookie(result.token, re
 ```
 
 Apply the schema first: `psql -f node_modules/@quxkit/identity-kit/sql/001_identity.sql`,
-`sql/005_hardening.sql`, `sql/006_events.sql` and `sql/010_realms.sql` (all re-runnable;
+`sql/005_hardening.sql`, `sql/006_events.sql`, `sql/010_realms.sql` and `sql/015_suspension.sql` (all re-runnable;
 see [Schema](#schema)).
 
 `db` is any `SqlExecutor` — two methods, `query` and `transaction`. The `./pg`
@@ -469,6 +469,44 @@ and `retryAfterMs`. Pass the caller's IP as `SignupInput.ipAddress` and
 `SessionMeta.ipAddress` so the keys include it. The Postgres implementation
 needs `sql/005_hardening.sql`; `sweepExpired()` prunes idle buckets.
 
+Each of signup, login, reset request, verification resend and magic link has a
+**second budget, per client address** across every account it names
+(`signup_address` 30/hour, `login_address` 60/5 min, the three mail-sending
+ones 20/hour). Without it every new email is a new bucket, and one address can
+try ten passwords against every account or have the reset mail sent to any
+number of strangers. An IPv6 client is counted by its /64 (`addressBucket`).
+`changePassword` meters guesses at the current password per account
+(`password_check`, 10/15 min). All are rules like any other: override them in
+`rules`. They only work if the address you pass is the client's: behind a
+proxy, `nodeListener({ trustProxy: true })` reads the entry your proxy wrote
+(`trustProxy: 2` for two proxies of your own), and `forwardedClient()` does the
+same for your own adapter. Never trust the header on a server that can be
+reached directly.
+
+## Suspending an account
+
+```ts
+await identity.suspend(userId, 'chargeback fraud');   // signed out everywhere, now
+await identity.unsuspend(userId);                     // signs in again the usual way
+```
+
+Apply `sql/015_suspension.sql` (**required**). A suspended account cannot sign
+in by any door (password, magic link, passkey, social), hold a session, resolve
+an API key it owns, or be issued tokens by the provider, until it is lifted. A
+password reset does not lift it, and nothing is deleted, so lifting it restores
+the account with its keys. The reason is kept for the operator
+(`users.suspended_reason`, and on the `account_suspended` event) and is never
+shown to the person: the password door answers a suspended account exactly as
+it answers a wrong password.
+
+Do not use `locked_until` for this. That column is the wrong-password backoff:
+a reset clears it and nothing but the password door reads it.
+
+The same rule (`src/standing.ts`) covers an account whose deletion is pending.
+`createSession` refuses both with `account_unavailable`, and `linkOrCreate`
+answers `{ kind: 'unavailable', reason }`, so a social callback you wire up
+yourself cannot sign either back in.
+
 ## Breached passwords
 
 ```ts
@@ -649,6 +687,8 @@ a property of the return types).
 | `not_found` | requestDeletion, beginTotpEnrolment, removeTotp | no such user |
 | `rate_limited` | signup, login, requestPasswordReset, resendVerification, verifyTotp, verifyRecoveryCode | limiter refused; `retryAfterMs` |
 | `reauth_required` | beginTotpEnrolment | proof missing, wrong, stale or for another user |
+| `account_unavailable` | createSession, and so every sign-in that ends in one | the account is suspended or its deletion is pending (`reason`); HTTP 403 |
+| `invalid_state` | beginTotpEnrolment, rollApiKey | an authenticator is already set up (remove it first); a key that cannot be rolled |
 | `enrolment_not_started` | confirmTotpEnrolment | no factor to confirm |
 | `invalid_code` | confirmTotpEnrolment | the TOTP code did not verify |
 | `totp_key_version` | MFA verify | secret sealed under a key version not in `totp.previousKeys` |
@@ -853,12 +893,14 @@ see [Realms](#realms)); `011_apikey_roll.sql` adds `rolled_from`, `replaced_by` 
 `oidc_access_tokens.family_id` (required with `009`); `013_oidc_backchannel.sql`
 adds `oidc_clients.backchannel_logout_uri`, who signed in where, and the logout
 outbox (required with `012`); `014_oidc_logout_receive.sql` adds the logout-token
-replay table (with `004`, for an app that receives back-channel logouts).
+replay table (with `004`, for an app that receives back-channel logouts);
+`015_suspension.sql` adds `users.suspended_at` and `suspended_reason` (required by the core;
+see [Suspending an account](#suspending-an-account)).
 Everything else cascades on delete; every file is re-runnable,
 applied in order:
 
 ```sh
-for f in 001_identity 002_mfa 003_apikeys 004_oidc 005_hardening 006_events 007_passkeys 008_magic 009_oidc_provider 010_realms 011_apikey_roll 012_oidc_refresh 013_oidc_backchannel 014_oidc_logout_receive; do
+for f in 001_identity 002_mfa 003_apikeys 004_oidc 005_hardening 006_events 007_passkeys 008_magic 009_oidc_provider 010_realms 011_apikey_roll 012_oidc_refresh 013_oidc_backchannel 014_oidc_logout_receive 015_suspension; do
   psql -v ON_ERROR_STOP=1 -f "node_modules/@quxkit/identity-kit/sql/$f.sql"
 done
 ```
