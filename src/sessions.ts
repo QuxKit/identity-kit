@@ -10,9 +10,11 @@
 // Expiry is enforced by comparison on read, never by the sweep. A cleanup job
 // that stops running must not silently extend everyone's session.
 
+import { IdentityError } from './errors.ts';
 import { DEFAULT_EVENT_RETENTION_MS, recordEvent, sweepEvents } from './events.ts';
 import { realmOf } from './realm.ts';
 import { type FamilyRevocationReason, revokeUserRefreshFamilies } from './refresh-families.ts';
+import { mayAct, standingOf } from './standing.ts';
 import { issueToken, sha256 } from './tokens.ts';
 import type { IdentityConfig, ResolvedSession, SessionMeta, SessionSummary, SqlExecutor, UserId } from './types.ts';
 
@@ -47,13 +49,26 @@ export async function createSession(
   const expiresAt = new Date(now.getTime() + IDLE_LIFETIME_MS);
   const absoluteExpiresAt = new Date(now.getTime() + ABSOLUTE_LIFETIME_MS);
 
-  await db.query(
+  // No session for an account that may not act (src/standing.ts). Decided in
+  // the INSERT itself, so there is no moment between a check and the row in
+  // which a suspension could land; and decided HERE, because every way of
+  // signing in ends here, including the ones a host wires up itself.
+  const made = await db.query<{ token_hash: string }>(
     `INSERT INTO identity.sessions
        (token_hash, user_id, expires_at, absolute_expires_at, ip_address, user_agent,
         created_at, last_seen_at, authenticated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $7, $7)`,
+     SELECT $1, u.id, $3, $4, $5, $6, $7, $7, $7
+       FROM identity.users u
+      WHERE u.id = $2 AND ${mayAct('u')}
+     RETURNING token_hash`,
     [hash, userId, expiresAt, absoluteExpiresAt, meta.ipAddress ?? null, meta.userAgent ?? null, now],
   );
+  if (made.length === 0) {
+    const reason = await standingOf(db, userId);
+    throw new IdentityError(
+      reason ? { code: 'account_unavailable', reason } : { code: 'not_found', what: `user ${userId}` },
+    );
+  }
   return { token: plaintext, expiresAt };
 }
 
@@ -114,10 +129,14 @@ export async function resolveSession(
   const rows = await db.query<SessionRow>(
     `SELECT token_hash, user_id, expires_at, absolute_expires_at, authenticated_at
        FROM identity.sessions
-      WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)`,
+      WHERE token_hash = $1
+        AND user_id IN (SELECT u.id FROM identity.users u WHERE u.realm = $2 AND u.suspended_at IS NULL)`,
     [tokenHash, realm],
   );
   const row = rows[0];
+  // Suspending revokes every session, so this clause is the second line: a
+  // session that slipped in around a suspension resolves to nothing. It is
+  // not deleted here, for the reason the realm clause gives.
   if (!row) return null;
 
   if (row.expires_at <= now || row.absolute_expires_at <= now) {

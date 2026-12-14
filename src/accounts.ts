@@ -87,6 +87,18 @@ export interface Accounts {
     now?: Date,
     meta?: SessionMeta,
   ): Promise<PasswordChanged>;
+  /**
+   * Stop an account, whatever credential it holds: every session and every
+   * app's sign-in ends now, and until `unsuspend` it cannot sign in by any
+   * door, resolve an API key it owns, or be issued tokens by the provider.
+   * A password reset does not lift it. Nothing is deleted, so lifting it
+   * restores the account as it was (signed out). `reason` is kept for the
+   * operator and recorded on the `account_suspended` event; the person is
+   * not told. Idempotent: suspending twice keeps the first time and reason.
+   */
+  suspend(userId: UserId, reason?: string, now?: Date, meta?: SessionMeta): Promise<void>;
+  /** Lift a suspension. The person signs in again the usual way. A no-op when not suspended. */
+  unsuspend(userId: UserId, now?: Date, meta?: SessionMeta): Promise<void>;
   requestDeletion(userId: UserId, now?: Date): Promise<void>;
   cancelDeletion(token: string, now?: Date): Promise<boolean>;
   purgeUnverified(now?: Date): Promise<number>;
@@ -100,6 +112,7 @@ interface UserRow {
   pepper_version: number;
   email_verified_at: Date | null;
   deletion_requested_at: Date | null;
+  suspended_at: Date | null;
   failed_logins: number;
   locked_until: Date | null;
 }
@@ -115,7 +128,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
   const findByEmail = async (email: string): Promise<UserRow | null> => {
     const rows = await db.query<UserRow>(
       `SELECT id, email, password_hash, pepper_version, email_verified_at,
-              deletion_requested_at, failed_logins, locked_until
+              deletion_requested_at, suspended_at, failed_logins, locked_until
          FROM identity.users WHERE realm = $1 AND email = $2`,
       [realm, email],
     );
@@ -305,9 +318,11 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       // After the password check and returning the same generic failure: an
       // unverified or deletion-pending account must not be distinguishable from
       // a wrong password by anyone who does not already know it.
-      if (!user.email_verified_at || user.deletion_requested_at) {
+      // A suspended account is one of these too (src/standing.ts): the same
+      // generic failure, so the password door says nothing about it either.
+      if (!user.email_verified_at || user.deletion_requested_at || user.suspended_at) {
         await clearFailures(user.id);
-        await failed(user.deletion_requested_at ? 'deletion_pending' : 'unverified');
+        await failed(user.suspended_at ? 'suspended' : user.deletion_requested_at ? 'deletion_pending' : 'unverified');
         return { kind: 'failed' };
       }
 
@@ -486,6 +501,45 @@ export function createAccounts(deps: AccountsDeps): Accounts {
      * irreversible action and a favourite of an attacker covering their tracks.
      * `purgeDeleted` then hard-deletes, freeing the address for re-registration.
      */
+    async suspend(userId, reason, now = clock(), meta = {}) {
+      await db.transaction(async (tx) => {
+        const rows = await tx.query<{ changed: boolean }>(
+          `UPDATE identity.users u
+              SET suspended_at = COALESCE(u.suspended_at, $2),
+                  suspended_reason = CASE WHEN u.suspended_at IS NULL THEN $3 ELSE u.suspended_reason END
+             FROM (SELECT id, suspended_at IS NULL AS changed FROM identity.users WHERE id = $1 AND realm = $4 FOR UPDATE) was
+            WHERE u.id = was.id
+          RETURNING was.changed`,
+          [userId, now, reason ?? null, realm],
+        );
+        const row = rows[0];
+        if (!row) throw new IdentityError({ code: 'not_found', what: `user ${userId}` });
+        // Signed out everywhere, in the transaction that suspends: the same
+        // reason as a deletion request, so every app is told (back-channel).
+        // Repeated on a second call on purpose: it costs nothing and closes
+        // anything created around the first.
+        await revokeAllSessions(tx, userId, undefined, meta, now, 'account');
+        if (row.changed) {
+          await recordEvent(tx, {
+            userId,
+            kind: 'account_suspended',
+            meta,
+            at: now,
+            metadata: { reason: reason ?? null },
+          });
+        }
+      });
+    },
+
+    async unsuspend(userId, now = clock(), meta = {}) {
+      const rows = await db.query<{ id: string }>(
+        `UPDATE identity.users SET suspended_at = NULL, suspended_reason = NULL
+          WHERE id = $1 AND realm = $2 AND suspended_at IS NOT NULL RETURNING id`,
+        [userId, realm],
+      );
+      if (rows.length > 0) await recordEvent(db, { userId, kind: 'account_unsuspended', meta, at: now });
+    },
+
     async requestDeletion(userId, now = clock()) {
       const rows = await db.query<{ email: string }>(
         'UPDATE identity.users SET deletion_requested_at = $2 WHERE id = $1 RETURNING email',

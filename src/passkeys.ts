@@ -38,6 +38,7 @@ import { createPgRateLimiter, limiterKey, type RateLimiter } from './ratelimit.t
 import { realmOf } from './realm.ts';
 import { DEFAULT_REAUTH_WINDOW_MS, type EnrolmentProof, requireRecentAuth } from './reauth.ts';
 import { finishLogin } from './session-login.ts';
+import { unavailable } from './standing.ts';
 import { sha256 } from './tokens.ts';
 import type { Clock, IdentityConfig, Logger, MailSender, SessionMeta, SqlExecutor, UserId } from './types.ts';
 
@@ -167,10 +168,12 @@ export function createPasskeys(opts: PasskeysOptions): Passkeys {
   };
 
   const userRow = async (userId: UserId) => {
-    const rows = await db.query<{ id: string; email: string; deletion_requested_at: Date | null }>(
-      'SELECT id, email, deletion_requested_at FROM identity.users WHERE id = $1',
-      [userId],
-    );
+    const rows = await db.query<{
+      id: string;
+      email: string;
+      deletion_requested_at: Date | null;
+      suspended_at: Date | null;
+    }>('SELECT id, email, deletion_requested_at, suspended_at FROM identity.users WHERE id = $1', [userId]);
     return rows[0] ?? null;
   };
 
@@ -392,8 +395,9 @@ export function createPasskeys(opts: PasskeysOptions): Passkeys {
       }
 
       const user = await userRow(cred.user_id);
-      if (!user || user.deletion_requested_at) {
-        await failed('deletion_pending');
+      const standing = user ? unavailable(user) : 'deletion_pending';
+      if (!user || standing) {
+        await failed(standing ?? 'deletion_pending');
         return { kind: 'failed' };
       }
       await db.query('UPDATE identity.passkeys SET counter = $2, last_used_at = $3 WHERE id = $1', [

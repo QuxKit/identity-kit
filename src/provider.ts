@@ -56,6 +56,7 @@ import * as jose from 'jose';
 import { IdentityError } from './errors.ts';
 import { recordEvent } from './events.ts';
 import { revokeFamilies } from './refresh-families.ts';
+import { unavailable } from './standing.ts';
 import type { Clock, SessionMeta, SqlExecutor } from './types.ts';
 
 /** How long an authorization code lives. Long enough for a redirect and a
@@ -673,14 +674,15 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
         scope: family.scope,
         absoluteExpiresAt: family.absolute_expires_at,
       };
-      const users = await tx.query<AccountRow & { deletion_requested_at: Date | null }>(
-        `SELECT id, email, email_verified_at, name, deletion_requested_at FROM identity.users WHERE id = $1`,
+      const users = await tx.query<AccountRow & { deletion_requested_at: Date | null; suspended_at: Date | null }>(
+        `SELECT id, email, email_verified_at, name, deletion_requested_at, suspended_at
+           FROM identity.users WHERE id = $1`,
         [family.user_id],
       );
       const found = users[0];
-      // An account that is closing cannot authenticate, and this is
-      // authenticating.
-      const account = found && !found.deletion_requested_at ? found : null;
+      // An account that is closing, or that has been suspended, cannot
+      // authenticate, and this is authenticating (src/standing.ts).
+      const account = found && !unavailable(found) ? found : null;
 
       if (token.rotated_at) {
         // A retired token. Inside the grace, and only while its successor is
@@ -942,12 +944,16 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
       );
       if (consumed.length === 0) refuse('invalid_grant', 'the code is unknown, already used, or expired');
 
-      const users = await db.query<AccountRow>(
-        `SELECT id, email, email_verified_at, name FROM identity.users WHERE id = $1`,
+      const users = await db.query<AccountRow & { deletion_requested_at: Date | null; suspended_at: Date | null }>(
+        `SELECT id, email, email_verified_at, name, deletion_requested_at, suspended_at
+           FROM identity.users WHERE id = $1`,
         [found.user_id],
       );
       const user = users[0];
       if (!user) refuse('invalid_grant', 'the account behind this code no longer exists');
+      // A code minted a moment before the account was suspended, or asked to be
+      // deleted, buys nothing (src/standing.ts).
+      if (user && unavailable(user)) refuse('invalid_grant', 'the account behind this code can no longer sign in');
       const account = user as NonNullable<typeof user>;
 
       // Who has signed in where (sql/013_oidc_backchannel.sql): the clients a
@@ -1032,7 +1038,8 @@ export function createOidcIssuer(opts: ProviderOptions): OidcIssuer {
            JOIN identity.users u ON u.id = t.user_id
            LEFT JOIN identity.oidc_refresh_families f ON f.id = t.family_id
           WHERE t.token_hash = $1 AND t.expires_at > $2
-            AND (t.family_id IS NULL OR f.revoked_at IS NULL)`,
+            AND (t.family_id IS NULL OR f.revoked_at IS NULL)
+            AND u.suspended_at IS NULL AND u.deletion_requested_at IS NULL`,
         [sha256(accessToken), clock()],
       );
       const row = rows[0];

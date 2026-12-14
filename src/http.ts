@@ -170,6 +170,8 @@ const STATUS: Partial<Record<IdentityErrorCode, number>> = {
   invalid_state: 409,
   rate_limited: 429,
   reauth_required: 401,
+  // A credential was proved and the account still may not act.
+  account_unavailable: 403,
   enrolment_not_started: 409,
   invalid_code: 400,
   invalid_challenge: 400,
