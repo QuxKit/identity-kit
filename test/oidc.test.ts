@@ -199,6 +199,7 @@ describe('identity-kit/oidc — end to end against a mock issuer', {
 
         const callback = issuer.authorize(begun.url);
         const { outcome, claims } = await oidc.complete('mock', callback, begun);
+        assert.equal(issuer.lastToken?.get('redirect_uri'), 'https://app.test/callback');
         assert.equal(claims.subject, 'sub-e2e-1');
         assert.equal(claims.email, 'e2e-new@example.com');
         assert.equal(claims.emailVerified, true);
@@ -222,6 +223,23 @@ describe('identity-kit/oidc — end to end against a mock issuer', {
           assert.equal(second.outcome.userId, outcome.userId);
           assert.equal(second.outcome.isNewUser, false);
         }
+      },
+    );
+  });
+
+  it('sends the configured redirect_uri to the token endpoint, whatever URL the host says it was called on (#27)', async () => {
+    await withIssuer(
+      { ...CLIENT, claims: { sub: 'sub-e2e-proxy', email: 'e2e-proxy@example.com', email_verified: true } },
+      async (issuer, oidc) => {
+        const begun = await oidc.begin('mock');
+        // What a Next app behind a proxy passes: the same path and query, on
+        // the address the server is bound to rather than the one registered.
+        const real = new URL(issuer.authorize(begun.url));
+        const seenByHost = `http://0.0.0.0:8080${real.pathname}${real.search}`;
+        const { outcome } = await oidc.complete('mock', seenByHost, begun);
+        assert.equal(outcome.kind, 'ok');
+        assert.equal(issuer.lastToken?.get('redirect_uri'), 'https://app.test/callback');
+        assert.equal(issuer.lastToken?.get('grant_type'), 'authorization_code');
       },
     );
   });
