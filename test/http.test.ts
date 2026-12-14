@@ -14,6 +14,7 @@ import {
   createCsrf,
   errorResponse,
   expressHandler,
+  forwardedClient,
   type HttpRequest,
   type HttpResponse,
   honoHandler,
@@ -144,11 +145,52 @@ describe('identity-kit/http — routes', { skip: harness === null ? SKIP_REASON 
   });
 
   it('rejects a non-object or malformed JSON body, and missing fields, with 400', async () => {
-    assert.equal((await must('POST', '/login', '{not json')).status, 400);
+    assert.equal((await must('POST', '/login', '{not json', { 'content-type': 'application/json' })).status, 400);
     assert.equal((await must('POST', '/login', [1, 2])).status, 400);
     const missing = await must('POST', '/login', { email: 'a@b.c' });
     assert.equal(missing.status, 400);
     assert.deepEqual(missing.body, { error: 'invalid_body', missing: 'password' });
+  });
+
+  it('a text body is JSON only when it says so: what a cross-site HTML form can send is refused', async () => {
+    // enctype="text/plain" needs no preflight and no script, and the body
+    // below is what such a form posts. It used to be parsed and to sign the
+    // visitor's browser in as whoever the attacker chose.
+    const form = '{"email":"rt-csrf@example.com","password":"correct horse battery","x":"="}';
+    for (const type of [
+      'text/plain',
+      'application/x-www-form-urlencoded',
+      'multipart/form-data; boundary=x',
+      undefined,
+    ]) {
+      const res = await must('POST', '/login', form, type ? { 'content-type': type } : {});
+      assert.equal(res.status, 415, String(type));
+      assert.deepEqual(res.body, { error: 'unsupported_media_type', expected: 'application/json' });
+      assert.equal(res.headers['set-cookie'], undefined);
+    }
+    for (const type of [
+      'application/json',
+      'application/json; charset=utf-8',
+      'Application/JSON',
+      'application/vnd.api+json',
+    ]) {
+      assert.equal((await must('POST', '/login', form, { 'content-type': type })).status, 401, type);
+    }
+    // A body the host already parsed (Express's json()) was filtered there, and an empty one is not a body.
+    assert.equal((await must('POST', '/login', { email: 'rt-csrf@example.com', password: 'x' })).status, 401);
+    assert.notEqual((await must('POST', '/logout', '')).status, 415);
+  });
+
+  it('the forwarded client is the entry your own proxy wrote, never the one the caller did', () => {
+    // Proxies append: the left of the header is whatever the client sent.
+    assert.equal(forwardedClient('198.51.100.77, 203.0.113.9'), '203.0.113.9');
+    assert.equal(forwardedClient('1.1.1.1, 2.2.2.2, 198.51.100.77, 203.0.113.9', 2), '198.51.100.77');
+    assert.equal(forwardedClient(['1.1.1.1', '203.0.113.9']), '203.0.113.9');
+    assert.equal(forwardedClient('203.0.113.9'), '203.0.113.9');
+    // Too short for the proxies claimed, or absent: no answer, and the socket's address stands.
+    assert.equal(forwardedClient('203.0.113.9', 2), null);
+    assert.equal(forwardedClient(undefined), null);
+    assert.equal(forwardedClient(' , '), null);
   });
 
   it('signup → verify → login sets the session cookie; session, logout clear it', async () => {
@@ -595,7 +637,7 @@ describe('identity-kit/http — routes', { skip: harness === null ? SKIP_REASON 
           req: {
             method,
             path,
-            header: () => ({ 'User-Agent': 'hono-test', ...headers }),
+            header: () => ({ 'User-Agent': 'hono-test', 'Content-Type': 'application/json', ...headers }),
             text: async () => (body === undefined ? '' : JSON.stringify(body)),
           },
           header(k: string, v: string, o?: { append?: boolean }) {

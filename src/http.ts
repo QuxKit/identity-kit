@@ -132,6 +132,31 @@ export function cookies(req: HttpRequest): Record<string, string> {
   return out;
 }
 
+const isJson = (contentType: string | string[] | undefined): boolean => {
+  const value = (Array.isArray(contentType) ? contentType[0] : contentType) ?? '';
+  const type = value.split(';')[0]?.trim().toLowerCase() ?? '';
+  return type === 'application/json' || type.endsWith('+json');
+};
+
+/**
+ * The client's address from `X-Forwarded-For`, given how many proxies of YOUR
+ * OWN stand in front of this server. Each proxy appends the address it saw, so
+ * the entries a client can forge are on the LEFT and the ones your proxies
+ * wrote are on the right: with one proxy the client is the last entry, with
+ * two it is the one before. Taking the first entry, as this used to, is taking
+ * the client's word for its own address, and with it a fresh rate-limit
+ * bucket for every request. Returns null when the header is too short to hold
+ * that many hops, so the caller falls back to the socket.
+ */
+export function forwardedClient(header: string | string[] | undefined, trustedProxies = 1): string | null {
+  const entries = (Array.isArray(header) ? header.join(',') : (header ?? ''))
+    .split(',')
+    .map((e) => e.trim())
+    .filter((e) => e.length > 0);
+  const hops = Math.max(1, Math.floor(trustedProxies));
+  return entries.length >= hops ? (entries[entries.length - hops] ?? null) : null;
+}
+
 const objectBody = (req: HttpRequest): Record<string, unknown> | null => {
   let body = req.body;
   if (typeof body === 'string') {
@@ -569,6 +594,16 @@ export function routes(opts: RoutesOptions): Routes {
       if (opts.csrf && method !== 'GET' && !csrf.verify(req)) return json(403, { error: 'csrf' });
       let body: Record<string, unknown> | null = null;
       if (req.body !== undefined && req.body !== '') {
+        // A body that arrives as text is JSON only if it SAYS so. Parsing
+        // whatever came let another site post one with a plain HTML form
+        // (enctype text/plain needs no preflight and no script): a login that
+        // signed the visitor's browser into the attacker's account, or, from a
+        // sibling subdomain, any signed-in POST here. `application/json` cannot
+        // be sent cross-site without a preflight this server never answers. A
+        // body the host already parsed (Express's json()) was filtered there.
+        if (typeof req.body === 'string' && !isJson(req.headers['content-type'])) {
+          return json(415, { error: 'unsupported_media_type', expected: 'application/json' });
+        }
         body = objectBody(req);
         if (body === null) return json(400, { error: 'invalid_body', missing: 'json object' });
       }
@@ -619,16 +654,18 @@ const writeNode = (res: ServerResponse, out: HttpResponse): void => {
 /**
  * `http.createServer(nodeListener(routes))`, or call it from your own listener
  * and treat a `false` return as "not ours". The client ip is
- * `socket.remoteAddress` unless `trustProxy` reads `x-forwarded-for`.
+ * `socket.remoteAddress` unless `trustProxy` reads `x-forwarded-for`:
+ * `true` for one proxy of your own in front of this server, or the number of
+ * them (`forwardedClient`). Never set it when the server is reachable
+ * directly: the header is then entirely the caller's.
  */
-export function nodeListener(r: Routes, o: { trustProxy?: boolean; maxBodyBytes?: number } = {}) {
+export function nodeListener(r: Routes, o: { trustProxy?: boolean | number; maxBodyBytes?: number } = {}) {
   return async (req: IncomingMessage, res: ServerResponse): Promise<boolean> => {
     const url = new URL(req.url ?? '/', 'http://localhost');
     let ip = req.socket?.remoteAddress ?? null;
     if (o.trustProxy) {
-      const xff = req.headers['x-forwarded-for'];
-      const first = (Array.isArray(xff) ? xff[0] : xff)?.split(',')[0]?.trim();
-      if (first) ip = first;
+      const client = forwardedClient(req.headers['x-forwarded-for'], o.trustProxy === true ? 1 : o.trustProxy);
+      if (client) ip = client;
     }
     let body: string | undefined;
     if (req.method !== 'GET' && req.method !== 'HEAD') {
