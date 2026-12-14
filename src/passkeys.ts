@@ -354,8 +354,6 @@ export function createPasskeys(opts: PasskeysOptions): Passkeys {
           metadata: { reason, credentialId: cred.id },
         });
 
-      // Counter first, before the signature: a regression is its own finding
-      // (a cloned authenticator), not one more "did not verify".
       let presented: number;
       try {
         presented = parseAuthenticatorData(isoBase64URL.toBuffer(response.response.authenticatorData)).counter;
@@ -363,13 +361,15 @@ export function createPasskeys(opts: PasskeysOptions): Passkeys {
         await failed('passkey_malformed');
         return { kind: 'failed' };
       }
-      if ((stored > 0 || presented > 0) && presented <= stored) {
-        await failed('passkey_counter_regression');
-        throw new IdentityError({ code: 'passkey_counter_regression', credentialId: cred.id, stored, presented });
-      }
 
+      // The signature first. The counter used to be judged before it, on bytes
+      // nobody had signed: anyone who knew a credential id could send a low
+      // counter and be told the stored one, be told the credential exists, and
+      // put a "cloned authenticator" entry in its owner's security log. The
+      // library is handed a stored counter of 0 so that it judges the
+      // signature alone; the regression is ours to call, below, once the
+      // assertion is known to come from a holder of the key.
       let verified = false;
-      let newCounter = stored;
       try {
         const v = await verifyAuthenticationResponse({
           response,
@@ -380,12 +380,11 @@ export function createPasskeys(opts: PasskeysOptions): Passkeys {
           credential: {
             id: cred.id,
             publicKey: new Uint8Array(cred.public_key),
-            counter: stored,
+            counter: 0,
             transports: cred.transports as AuthenticatorTransport[],
           },
         });
         verified = v.verified;
-        newCounter = v.authenticationInfo.newCounter;
       } catch (e) {
         opts.logger?.debug(`passkey assertion rejected: ${e instanceof Error ? e.message : String(e)}`);
       }
@@ -393,6 +392,14 @@ export function createPasskeys(opts: PasskeysOptions): Passkeys {
         await failed('passkey_verification_failed');
         return { kind: 'failed' };
       }
+
+      // A regression is its own finding (a cloned authenticator), not one more
+      // "did not verify": a correctly signed assertion whose counter went back.
+      if ((stored > 0 || presented > 0) && presented <= stored) {
+        await failed('passkey_counter_regression');
+        throw new IdentityError({ code: 'passkey_counter_regression', credentialId: cred.id, stored, presented });
+      }
+      const newCounter = presented;
 
       const user = await userRow(cred.user_id);
       const standing = user ? unavailable(user) : 'deletion_pending';

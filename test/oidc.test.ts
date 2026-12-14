@@ -9,9 +9,11 @@ import { createHash, randomBytes } from 'node:crypto';
 import { after, describe, it } from 'node:test';
 
 import { IdentityError } from '../src/errors.ts';
+import { createIdentity } from '../src/instance.ts';
 import { createOidc } from '../src/oidc.ts';
 import { linkOrCreate } from '../src/oidc-link.ts';
-import { type Harness, one, SKIP_REASON, setupDatabase } from './harness.ts';
+import { createSession } from '../src/sessions.ts';
+import { type Harness, one, SKIP_REASON, setupDatabase, testConfig, tokenFrom } from './harness.ts';
 import { startMockIssuer } from './mock-issuer.ts';
 
 const harness = await setupDatabase();
@@ -135,6 +137,53 @@ describe('identity-kit/oidc — account linking', { skip: harness === null ? SKI
   it('reports no_email when the provider returns none', async () => {
     const r = await linkOrCreate(h.db, claims({ email: null }), NOW);
     assert.equal(r.kind, 'no_email');
+  });
+
+  it('a link made on an unproven address does not survive the owner proving it', async () => {
+    // A provider that does not vouch for the address still gets an account and
+    // a session here. That used to be a standing key to whoever later proved
+    // the address: the stranger's link stayed, and "already linked" signed them
+    // into the verified account for good.
+    const id = createIdentity({ db: h.db, config: testConfig, mail: h.mail, rateLimiter: null });
+    const stranger = claims({ subject: 'squatter-sub', email: 'owner@corp.example', emailVerified: false });
+    const squat = await linkOrCreate(h.db, stranger, NOW);
+    assert.equal(squat.kind, 'ok');
+    if (squat.kind !== 'ok') return;
+    const squatSession = await createSession(h.db, squat.userId, {}, new Date());
+
+    // The owner arrives, is told the address has an account, and resets.
+    h.mail.clear();
+    await id.requestPasswordReset('owner@corp.example');
+    const done = await id.resetPassword(
+      tokenFrom(h.mail.first('owner@corp.example').body),
+      'the owner sets a password',
+    );
+    assert.equal(done.kind, 'done');
+
+    assert.equal(await id.resolveSession(squatSession.token), null);
+    // The stranger's identity is no longer linked; with the address now
+    // verified here and not by their provider, it is refused, not re-linked.
+    assert.deepEqual(await linkOrCreate(h.db, stranger, NOW), { kind: 'conflict', email: 'owner@corp.example' });
+    assert.equal(
+      (await id.login({ email: 'owner@corp.example', password: 'the owner sets a password' })).kind,
+      'session',
+    );
+
+    // The same through the verification link, and a link made AFTER proof is kept.
+    const second = claims({ subject: 'squatter-2', email: 'owner2@corp.example', emailVerified: false });
+    const squat2 = await linkOrCreate(h.db, second, NOW);
+    assert.equal(squat2.kind, 'ok');
+    h.mail.clear();
+    await id.resendVerification('owner2@corp.example');
+    assert.equal(await id.verifyEmail(tokenFrom(h.mail.first('owner2@corp.example').body)), true);
+    assert.deepEqual(await linkOrCreate(h.db, second, NOW), { kind: 'conflict', email: 'owner2@corp.example' });
+    const proven = claims({ subject: 'owner2-google', email: 'owner2@corp.example', emailVerified: true });
+    const linked = await linkOrCreate(h.db, proven, NOW);
+    assert.equal(linked.kind, 'ok');
+    h.mail.clear();
+    await id.requestPasswordReset('owner2@corp.example');
+    await id.resetPassword(tokenFrom(h.mail.first('owner2@corp.example').body), 'a later reset changes nothing');
+    assert.deepEqual(await linkOrCreate(h.db, proven, NOW), linked);
   });
 });
 

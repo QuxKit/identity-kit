@@ -173,6 +173,33 @@ export function createAccounts(deps: AccountsDeps): Accounts {
     if (key) await limit(key);
   };
 
+  /**
+   * The moment an address is first PROVED, by its verification link or a
+   * reset link: whatever was attached to the account before that was attached
+   * by someone who had not proved it. linkOrCreate makes an account, and a
+   * session, for a provider's UNVERIFIED address, so a stranger could sign in
+   * as victim@corp.example before the victim had an account; when the victim
+   * then signed up and verified or reset, that stranger's link was still
+   * there, and "already linked" signed them into the now-verified account for
+   * good. So, before the address is marked verified, the links and sessions
+   * made while it was not are ended. A no-op for an address already verified.
+   */
+  const dropUnprovenAccess = async (tx: SqlExecutor, userId: UserId, now: Date, linksOnly = false): Promise<void> => {
+    const rows = await tx.query<{ unproven: boolean }>(
+      'SELECT email_verified_at IS NULL AS unproven FROM identity.users WHERE id = $1 FOR UPDATE',
+      [userId],
+    );
+    if (!rows[0]?.unproven) return;
+    const present = await tx.query<{ links: string | null }>(
+      `SELECT to_regclass('identity.oauth_identities')::text AS links`,
+    );
+    if (present[0]?.links != null) await tx.query('DELETE FROM identity.oauth_identities WHERE user_id = $1', [userId]);
+    // A reset ends every session and sign-in itself, under its own reason.
+    if (linksOnly) return;
+    await tx.query('DELETE FROM identity.sessions WHERE user_id = $1', [userId]);
+    await revokeUserRefreshFamilies(tx, userId, 'account', now);
+  };
+
   // Incremented in place and read back, never read-then-written: two wrong
   // passwords arriving together must both count, or backoff can be held off
   // indefinitely by keeping the requests concurrent.
@@ -273,6 +300,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
           await tx.query('DELETE FROM identity.sessions WHERE user_id = $1', [row.user_id]);
           await revokeUserRefreshFamilies(tx, row.user_id, 'email_changed', now);
         } else {
+          await dropUnprovenAccess(tx, row.user_id, now);
           await tx.query('UPDATE identity.users SET email_verified_at = $2 WHERE id = $1', [row.user_id, now]);
         }
         return true;
@@ -422,6 +450,8 @@ export function createAccounts(deps: AccountsDeps): Accounts {
         if (problem) return { kind: 'weak', message: problem };
 
         const passwordHash = await credentials.hashPassword(newPassword);
+        // A reset proves the address, so it is a first verification too.
+        await dropUnprovenAccess(tx, row.user_id, now, true);
         const updated = await tx.query<{ email: string }>(
           `UPDATE identity.users
               SET password_hash = $2, pepper_version = $3, failed_logins = 0,
