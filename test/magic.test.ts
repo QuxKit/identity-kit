@@ -108,6 +108,53 @@ describe('identity-kit/magic', { skip: harness === null ? SKIP_REASON : false },
     assert.deepEqual(await magic.consume({ token: 'nope' }, {}, T0), { kind: 'invalid' });
   });
 
+  it('one link signs in once, and one reset link sets one password, however many requests carry it', async () => {
+    await verifiedUser('ml-once@example.com');
+    await magic.request({ email: 'ml-once@example.com' }, T0);
+    const link = tokenFrom(h.mail.first('ml-once@example.com').body);
+    const consumed = await Promise.all(
+      Array.from({ length: 8 }, () => magic.consume({ token: link }, meta, later(1000))),
+    );
+    assert.equal(consumed.filter((r) => r.kind === 'session').length, 1, 'a magic link made more than one session');
+
+    h.mail.clear();
+    await id.requestPasswordReset('ml-once@example.com');
+    const reset = tokenFrom(h.mail.first('ml-once@example.com').body);
+    const results = await Promise.all(
+      ['first new passphrase', 'second new passphrase', 'third new passphrase'].map((p) => id.resetPassword(reset, p)),
+    );
+    assert.equal(results.filter((r) => r.kind === 'done').length, 1, 'a reset link set more than one password');
+  });
+
+  it('a password change, or a reset, ends every link mailed before it', async () => {
+    const userId = await verifiedUser('ml-stale@example.com');
+    // Whoever asked for these may be exactly who the change is meant to shut out.
+    await magic.request({ email: 'ml-stale@example.com' }, T0);
+    const magicLink = tokenFrom(h.mail.first('ml-stale@example.com').body);
+    h.mail.clear();
+    await id.requestPasswordReset('ml-stale@example.com');
+    const resetLink = tokenFrom(h.mail.first('ml-stale@example.com').body);
+
+    await id.changePassword(userId, 'correct horse battery', 'the owner chose a new one');
+    assert.deepEqual(await magic.consume({ token: magicLink }, meta, later(1000)), { kind: 'invalid' });
+    assert.equal((await id.resetPassword(resetLink, 'the attacker chose this one')).kind, 'invalid');
+    assert.equal(
+      (await id.login({ email: 'ml-stale@example.com', password: 'the owner chose a new one' })).kind,
+      'session',
+    );
+
+    // And the other way: a reset ends a magic link mailed before it.
+    await magic.request({ email: 'ml-stale@example.com' }, T0);
+    const second = tokenFrom(h.mail.first('ml-stale@example.com').body);
+    h.mail.clear();
+    await id.requestPasswordReset('ml-stale@example.com');
+    assert.equal(
+      (await id.resetPassword(tokenFrom(h.mail.first('ml-stale@example.com').body), 'reset to this instead')).kind,
+      'done',
+    );
+    assert.deepEqual(await magic.consume({ token: second }, meta, later(1000)), { kind: 'invalid' });
+  });
+
   it('a link issued before deletion is refused at consume time', async () => {
     const userId = await verifiedUser('ml-race@example.com');
     await magic.request({ email: 'ml-race@example.com' }, T0);

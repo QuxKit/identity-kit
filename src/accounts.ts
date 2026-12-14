@@ -16,7 +16,7 @@ import { realmOf, realmSubject } from './realm.ts';
 import { revokeUserRefreshFamilies } from './refresh-families.ts';
 import { assertRegistrationAllowed } from './registration.ts';
 import { finishLogin } from './session-login.ts';
-import { revokeAllSessions, rotateSession } from './sessions.ts';
+import { dropOutstandingLinks, revokeAllSessions, rotateSession } from './sessions.ts';
 import { expiresIn, issueToken, sha256 } from './tokens.ts';
 import type {
   Clock,
@@ -403,17 +403,19 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       const outcome = await db.transaction<
         { kind: 'invalid' } | { kind: 'weak'; message: string } | { kind: 'ok'; email: string }
       >(async (tx) => {
+        // Burned first, and burned by the statement that finds it: the
+        // alternative "burned only on failures we recognise" grows an exception
+        // that leaves the token live, and a SELECT followed by a DELETE let two
+        // requests carrying the same link both read it and both set a password.
+        // The second DELETE now waits on the first and finds nothing.
         const rows = await tx.query<{ user_id: string; expires_at: Date }>(
-          `SELECT user_id, expires_at FROM identity.password_reset_tokens
-            WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)`,
+          `DELETE FROM identity.password_reset_tokens
+            WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)
+            RETURNING user_id, expires_at`,
           [tokenHash, realm],
         );
         const row = rows[0];
         if (!row) return { kind: 'invalid' };
-
-        // Burned first — the alternative "burned only on failures we recognise"
-        // grows an exception that leaves the token live.
-        await tx.query('DELETE FROM identity.password_reset_tokens WHERE user_id = $1', [row.user_id]);
         if (row.expires_at <= now) return { kind: 'invalid' };
 
         const problem = await passwordProblemAsync(config, newPassword);
@@ -428,6 +430,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
           [row.user_id, passwordHash, config.pepperVersion, now],
         );
         await tx.query('DELETE FROM identity.sessions WHERE user_id = $1', [row.user_id]);
+        await dropOutstandingLinks(tx, row.user_id);
         // A phone app's refresh token is a session by another name.
         await revokeUserRefreshFamilies(tx, row.user_id, 'password_reset', now, meta);
         // In the transaction: the event and the new password commit together.
@@ -478,6 +481,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
           config.pepperVersion,
         ]);
         await recordEvent(tx, { userId, kind: 'password_changed', meta, at: now });
+        await dropOutstandingLinks(tx, userId);
         await revokeAllSessions(tx, userId, keepSessionHash, undefined, now, 'password_changed');
         const changed: PasswordChanged = {};
         if (keepSessionHash && config.rotateSessions) {

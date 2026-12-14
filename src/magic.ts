@@ -124,14 +124,17 @@ export function createMagic(opts: MagicOptions): Magic {
       const tokenHash = sha256(input.token);
       const outcome = await db.transaction<{ kind: 'invalid' } | { kind: 'ok'; userId: UserId; email: string }>(
         async (tx) => {
+          // Burned on any use, before anything is decided, and by the statement
+          // that finds it: read-then-delete let two requests with one link both
+          // read it and both get a session.
           const rows = await tx.query<{ user_id: string; expires_at: Date }>(
-            `SELECT user_id, expires_at FROM identity.magic_link_tokens
-              WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)`,
+            `DELETE FROM identity.magic_link_tokens
+              WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)
+              RETURNING user_id, expires_at`,
             [tokenHash, realm],
           );
           const row = rows[0];
           if (!row) return { kind: 'invalid' };
-          // Burned on any use, before anything is decided.
           await tx.query('DELETE FROM identity.magic_link_tokens WHERE user_id = $1', [row.user_id]);
           if (row.expires_at <= now) return { kind: 'invalid' };
           const users = await tx.query<{

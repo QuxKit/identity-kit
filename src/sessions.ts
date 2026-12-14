@@ -193,6 +193,25 @@ export async function revokeSession(
 }
 
 /**
+ * End every credential that was MAILED or half-issued to this account and has
+ * not been used: reset links, magic links, and logins waiting on a second
+ * factor. Called when the password changes, by reset or by the owner: a link
+ * requested before that moment was requested by someone who may be exactly
+ * who the change is meant to shut out, and it used to stay good for the rest
+ * of its quarter of an hour. The magic-link and MFA tables are opt-in, so
+ * each is looked for first.
+ */
+export async function dropOutstandingLinks(db: SqlExecutor, userId: UserId): Promise<void> {
+  await db.query('DELETE FROM identity.password_reset_tokens WHERE user_id = $1', [userId]);
+  const present = await db.query<{ magic: string | null; pending: string | null }>(
+    `SELECT to_regclass('identity.magic_link_tokens')::text AS magic,
+            to_regclass('identity.pending_logins')::text AS pending`,
+  );
+  if (present[0]?.magic != null) await db.query('DELETE FROM identity.magic_link_tokens WHERE user_id = $1', [userId]);
+  if (present[0]?.pending != null) await db.query('DELETE FROM identity.pending_logins WHERE user_id = $1', [userId]);
+}
+
+/**
  * Every session for a user, optionally sparing the one making the request.
  *
  * Fires on password change, password reset and email change — any change to
