@@ -30,13 +30,7 @@ export interface RateLimitRule {
 }
 
 export type RateLimitAction =
-  | 'signup'
-  | 'login'
-  | 'password_reset'
-  | 'verification_resend'
-  | 'mfa_verify'
-  | 'passkey_auth'
-  | 'magic_link';
+  'signup' | 'login' | 'password_reset' | 'verification_resend' | 'mfa_verify' | 'passkey_auth' | 'magic_link';
 
 export type RateLimitRules = Record<RateLimitAction | 'default', RateLimitRule>;
 

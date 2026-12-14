@@ -125,11 +125,11 @@
     "prepublishOnly": "pnpm lint && pnpm typecheck && pnpm build && pnpm test"
   },
   "dependencies": {
-    "@node-rs/argon2": "^2.0.0",
-    "@simplewebauthn/server": "^14.0.2",
-    "jose": "^6.2.12",
-    "openid-client": "^6.8.8",
-    "otpauth": "^9.3.0"
+    "@node-rs/argon2": "^2.2.2",
+    "@simplewebauthn/server": "^14.2.0",
+    "jose": "^6.3.1",
+    "openid-client": "^6.9.1",
+    "otpauth": "^9.6.0"
   },
   "peerDependencies": {
     "pg": "^8.11.0"
@@ -140,13 +140,13 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.5.8",
-    "@types/node": "^26.5.1",
-    "@types/pg": "^8.21.0",
+    "@biomejs/biome": "^2.6.11",
+    "@types/node": "^26.6.12",
+    "@types/pg": "^8.23.1",
     "c8": "^12.0.0",
-    "pg": "^8.23.0",
+    "pg": "^8.23.1",
     "tsup": "^9.0.0",
-    "tsx": "^4.19.2",
+    "tsx": "^4.23.16",
     "typescript": "^5.9.3"
   },
   "publishConfig": {

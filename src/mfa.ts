@@ -268,9 +268,7 @@ export function createMfa(opts: MfaOptions): Mfa {
   };
 
   type Pending =
-    | { kind: 'ok'; userId: string; tokenHash: string; attempt: number }
-    | { kind: 'invalid' }
-    | { kind: 'exhausted' };
+    { kind: 'ok'; userId: string; tokenHash: string; attempt: number } | { kind: 'invalid' } | { kind: 'exhausted' };
 
   // Charge one attempt, in its own committed transaction, BEFORE the factor is
   // checked — so a crash or a thrown error still costs the attacker the attempt.
