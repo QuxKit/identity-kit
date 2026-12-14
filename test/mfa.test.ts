@@ -50,13 +50,91 @@ describe('identity-kit/mfa', { skip: harness === null ? SKIP_REASON : false }, (
     const userId = await verifiedUser('mona@example.com', 'correct horse battery');
     const { secret } = await mfa.beginTotpEnrolment(userId, { password: 'correct horse battery' });
     const t0 = new Date('2026-08-15T12:00:00Z');
-    const { recoveryCodes: codes } = await mfa.confirmTotpEnrolment(userId, codeFor(secret, t0), t0);
-    assert.equal(codes.length, 10);
     // a bad code at enrolment is rejected, so a mis-scanned QR does not brick it
     await assert.rejects(
       () => mfa.confirmTotpEnrolment(userId, '000000', t0),
       (e: unknown) => IdentityError.hasCode(e, 'invalid_code'),
     );
+    const { recoveryCodes: codes } = await mfa.confirmTotpEnrolment(userId, codeFor(secret, t0), t0);
+    assert.equal(codes.length, 10);
+  });
+
+  it('beginning enrolment again never switches off a factor that is in use', async () => {
+    // beginTotpEnrolment used to reset confirmed_at on its upsert: one call,
+    // needing only a ten-minute-old session, and the next password login had
+    // no second factor. No code, no password, no event, no mail.
+    const userId = await verifiedUser('downgrade@example.com', 'correct horse battery');
+    const { secret } = await mfa.beginTotpEnrolment(userId, { password: 'correct horse battery' });
+    const t0 = new Date('2026-08-15T12:00:00Z');
+
+    // Still in progress: beginning again replaces the secret, as before.
+    const again = await mfa.beginTotpEnrolment(userId, { password: 'correct horse battery' });
+    assert.notEqual(again.secret, secret);
+    const { recoveryCodes } = await mfa.confirmTotpEnrolment(userId, codeFor(again.secret, t0), t0);
+
+    const refused = (e: unknown) => IdentityError.hasCode(e, 'invalid_state') && /already set up/.test(e.message);
+    await assert.rejects(() => mfa.beginTotpEnrolment(userId, { password: 'correct horse battery' }), refused);
+    const session = await id.login({ email: 'downgrade@example.com', password: 'correct horse battery' });
+    assert.equal(session.kind, 'mfa_required', 'the password alone signed in after a second begin');
+    // The secret the authenticator holds still works, and the codes were not reissued.
+    const t1 = new Date(t0.getTime() + 60_000);
+    assert.equal(
+      (
+        await mfa.verifyTotp(
+          session.kind === 'mfa_required' ? session.pendingToken : '',
+          codeFor(again.secret, t1),
+          {},
+          t1,
+        )
+      ).kind,
+      'session',
+    );
+    await assert.rejects(
+      () => mfa.confirmTotpEnrolment(userId, codeFor(again.secret, new Date(t1.getTime() + 60_000)), t1),
+      (e: unknown) => IdentityError.hasCode(e, 'enrolment_not_started'),
+    );
+    assert.equal(await mfa.remainingRecoveryCodes(userId), recoveryCodes.length);
+
+    // Removed the proper way, it can be set up afresh.
+    await mfa.removeTotp(userId, 'correct horse battery');
+    await mfa.beginTotpEnrolment(userId, { password: 'correct horse battery' });
+  });
+
+  it('one code, one recovery code and one pending login each sign in once, however many requests arrive together', async () => {
+    const userId = await verifiedUser('together@example.com', 'correct horse battery');
+    const { secret } = await mfa.beginTotpEnrolment(userId, { password: 'correct horse battery' });
+    const t0 = new Date('2026-08-15T12:00:00Z');
+    const { recoveryCodes } = await mfa.confirmTotpEnrolment(userId, codeFor(secret, t0), t0);
+    const pending = async () => {
+      const l = await id.login({ email: 'together@example.com', password: 'correct horse battery' });
+      return l.kind === 'mfa_required' ? l.pendingToken : '';
+    };
+    const sessions = (rs: { kind: string }[]) => rs.filter((r) => r.kind === 'session').length;
+
+    // The same code on two pending logins at once: the step is claimed once.
+    const t1 = new Date(t0.getTime() + 60_000);
+    const [p1, p2] = [await pending(), await pending()];
+    const code = codeFor(secret, t1);
+    assert.equal(sessions(await Promise.all([p1, p2].map((p) => mfa.verifyTotp(p, code, {}, t1)))), 1);
+
+    // The same recovery code on two pending logins at once.
+    const [p3, p4] = [await pending(), await pending()];
+    const recovery = recoveryCodes[0] as string;
+    assert.equal(sessions(await Promise.all([p3, p4].map((p) => mfa.verifyRecoveryCode(p, recovery, {}, t1)))), 1);
+    assert.equal(await mfa.remainingRecoveryCodes(userId), recoveryCodes.length - 1);
+
+    // Twenty wrong guesses at once on ONE pending login: five are heard, no more.
+    const p5 = await pending();
+    const guesses = await Promise.all(Array.from({ length: 20 }, () => mfa.verifyTotp(p5, '000000', {}, t1)));
+    const row = await h.db.query<{ attempts: number }>(
+      'SELECT attempts FROM identity.pending_logins WHERE user_id = $1 ORDER BY attempts DESC LIMIT 1',
+      [userId],
+    );
+    assert.ok((row[0]?.attempts ?? 0) <= 5, `a pending login took ${row[0]?.attempts} guesses`);
+    assert.equal(sessions(guesses), 0);
+    // And the pending login is gone: the right code afterwards starts nothing.
+    const later = new Date(t1.getTime() + 120_000);
+    assert.notEqual((await mfa.verifyTotp(p5, codeFor(secret, later), {}, later)).kind, 'session');
   });
 
   it('login requires the second factor, and a fresh code completes it', async () => {

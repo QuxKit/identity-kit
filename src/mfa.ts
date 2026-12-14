@@ -274,25 +274,27 @@ export function createMfa(opts: MfaOptions): Mfa {
   // checked — so a crash or a thrown error still costs the attacker the attempt.
   const chargeAttempt = async (token: string, now: Date): Promise<Pending> => {
     const tokenHash = sha256(token);
-    return db.transaction(async (tx) => {
-      const rows = await tx.query<{ user_id: string; attempts: number; expires_at: Date }>(
-        `SELECT user_id, attempts, expires_at FROM identity.pending_logins
-          WHERE token_hash = $1 AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)`,
-        [tokenHash, realm],
-      );
-      const row = rows[0];
-      if (!row || row.expires_at <= now) return { kind: 'invalid' };
-      if (row.attempts >= MAX_PENDING_ATTEMPTS) {
-        await tx.query('DELETE FROM identity.pending_logins WHERE token_hash = $1', [tokenHash]);
-        return { kind: 'exhausted' };
-      }
-      const updated = await tx.query<{ attempts: number }>(
-        'UPDATE identity.pending_logins SET attempts = attempts + 1 WHERE token_hash = $1 RETURNING attempts',
-        [tokenHash],
-      );
-      // biome-ignore lint/style/noNonNullAssertion: UPDATE … RETURNING on the row just read inside the transaction
-      return { kind: 'ok', userId: row.user_id, tokenHash, attempt: updated[0]!.attempts };
-    });
+    // One statement decides and charges. Read-then-increment let every request
+    // that arrived together read a count below the limit and go on, so the
+    // bound on guesses was the pool's concurrency, not MAX_PENDING_ATTEMPTS.
+    const charged = await db.query<{ user_id: string; attempts: number }>(
+      `UPDATE identity.pending_logins SET attempts = attempts + 1
+        WHERE token_hash = $1 AND attempts < $3 AND expires_at > $4
+          AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)
+        RETURNING user_id, attempts`,
+      [tokenHash, realm, MAX_PENDING_ATTEMPTS, now],
+    );
+    const row = charged[0];
+    if (row) return { kind: 'ok', userId: row.user_id, tokenHash, attempt: row.attempts };
+    // Not charged: spent, expired, or not a token here. A spent one is destroyed.
+    const spent = await db.query(
+      `DELETE FROM identity.pending_logins
+        WHERE token_hash = $1 AND attempts >= $3 AND expires_at > $4
+          AND user_id IN (SELECT id FROM identity.users WHERE realm = $2)
+        RETURNING token_hash`,
+      [tokenHash, realm, MAX_PENDING_ATTEMPTS, now],
+    );
+    return spent.length > 0 ? { kind: 'exhausted' } : { kind: 'invalid' };
   };
 
   // The factor was wrong. Destroy the token if that was the last allowed guess.
@@ -353,15 +355,31 @@ export function createMfa(opts: MfaOptions): Mfa {
       if (!email) throw new IdentityError({ code: 'not_found', what: `user ${userId}` });
       const secret = randomBase32(20);
       const sealed = seal(secret);
-      await db.query(
-        `INSERT INTO identity.totp_factors (user_id, secret_cipher, secret_iv, secret_tag, key_version, last_used_step, confirmed_at)
+      // Only an UNCONFIRMED factor is replaced. This statement used to reset
+      // `confirmed_at` as well, so beginning enrolment on an account that
+      // already had an authenticator switched its second factor off there and
+      // then: no code, no password (a ten-minute-old session is proof enough
+      // for this call), no event and no mail, and the next password login was
+      // let straight in. A factor that is in use is taken off with removeTotp,
+      // which asks for the password and says so in the security log.
+      const begun = await db.query<{ user_id: string }>(
+        `INSERT INTO identity.totp_factors AS f (user_id, secret_cipher, secret_iv, secret_tag, key_version, last_used_step, confirmed_at)
          VALUES ($1, $2, $3, $4, $5, 0, NULL)
          ON CONFLICT (user_id) DO UPDATE SET
            secret_cipher = EXCLUDED.secret_cipher, secret_iv = EXCLUDED.secret_iv,
            secret_tag = EXCLUDED.secret_tag, key_version = EXCLUDED.key_version,
-           last_used_step = 0, confirmed_at = NULL`,
+           last_used_step = 0
+         WHERE f.confirmed_at IS NULL
+         RETURNING f.user_id`,
         [userId, sealed.cipher, sealed.iv, sealed.tag, totp.keyVersion],
       );
+      if (begun.length === 0) {
+        throw new IdentityError({
+          code: 'invalid_state',
+          what: 'totp factor',
+          reason: 'An authenticator is already set up on this account. Remove it before setting up another.',
+        });
+      }
       return { uri: totpFor(secret, email).toString(), secret };
     },
 
@@ -370,6 +388,9 @@ export function createMfa(opts: MfaOptions): Mfa {
     async confirmTotpEnrolment(userId, code, now = clock(), keepSessionHash, meta = {}) {
       const factor = await readFactor(userId);
       if (!factor) throw new IdentityError({ code: 'enrolment_not_started' });
+      // Confirming is for an enrolment in progress. On a factor already in use
+      // it would reissue the recovery codes to whoever held one valid code.
+      if (factor.confirmed_at) throw new IdentityError({ code: 'enrolment_not_started' });
       const hit = checkCode(unseal(factor), code, now);
       if (!hit) throw new IdentityError({ code: 'invalid_code' });
 
@@ -433,13 +454,22 @@ export function createMfa(opts: MfaOptions): Mfa {
       if (!email) return failFactor(pending);
       await resealIfStale(pending.userId, factor, secret);
 
-      await db.transaction(async (tx) => {
-        await tx.query('UPDATE identity.totp_factors SET last_used_step = $2 WHERE user_id = $1', [
-          pending.userId,
-          String(hit.step),
+      // The step is claimed and the pending login spent by statements that only
+      // one request can win: two arriving together with the same code used to
+      // both pass the comparison above and both get a session.
+      const won = await db.transaction(async (tx) => {
+        const stepped = await tx.query(
+          `UPDATE identity.totp_factors SET last_used_step = $2
+            WHERE user_id = $1 AND last_used_step < $2::bigint RETURNING user_id`,
+          [pending.userId, String(hit.step)],
+        );
+        if (stepped.length === 0) return false;
+        const spent = await tx.query('DELETE FROM identity.pending_logins WHERE token_hash = $1 RETURNING token_hash', [
+          pending.tokenHash,
         ]);
-        await tx.query('DELETE FROM identity.pending_logins WHERE token_hash = $1', [pending.tokenHash]);
+        return spent.length > 0;
       });
+      if (!won) return { kind: 'failed' };
       return finishLogin(db, mailer, pending.userId, email, meta, now, opts.logger, 'totp');
     },
 
@@ -469,10 +499,19 @@ export function createMfa(opts: MfaOptions): Mfa {
       const email = await userEmail(pending.userId);
       if (!email) return failFactor(pending);
 
-      await db.transaction(async (tx) => {
-        await tx.query('UPDATE identity.recovery_codes SET used_at = $2 WHERE id = $1', [matched, now]);
-        await tx.query('DELETE FROM identity.pending_logins WHERE token_hash = $1', [pending.tokenHash]);
+      // Single use is decided by the UPDATE, not by the read above it.
+      const won = await db.transaction(async (tx) => {
+        const used = await tx.query(
+          'UPDATE identity.recovery_codes SET used_at = $2 WHERE id = $1 AND used_at IS NULL RETURNING id',
+          [matched, now],
+        );
+        if (used.length === 0) return false;
+        const spent = await tx.query('DELETE FROM identity.pending_logins WHERE token_hash = $1 RETURNING token_hash', [
+          pending.tokenHash,
+        ]);
+        return spent.length > 0;
       });
+      if (!won) return { kind: 'failed' };
       // An unexpected one of these is a takeover in progress, and the mail is the
       // only place the user would find out.
       await mailer
