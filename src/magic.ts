@@ -18,7 +18,7 @@ import { createCredentials } from './credentials.ts';
 import { IdentityError } from './errors.ts';
 import { recordEvent } from './events.ts';
 import { createMailer, type Mailer } from './mail.ts';
-import { createPgRateLimiter, limiterKey, type RateLimiter } from './ratelimit.ts';
+import { addressKey, createPgRateLimiter, limiterKey, type RateLimiter } from './ratelimit.ts';
 import { realmOf, realmSubject } from './realm.ts';
 import { finishLogin } from './session-login.ts';
 import { expiresIn, issueToken, sha256 } from './tokens.ts';
@@ -86,6 +86,8 @@ export function createMagic(opts: MagicOptions): Magic {
   return {
     async request(input, now = clock()) {
       const email = normaliseEmail(input.email);
+      const byAddress = addressKey('magic_link_address', input.ipAddress);
+      if (byAddress) await limit(byAddress);
       await limit(limiterKey('magic_link', realmSubject(realm, email), input.ipAddress));
       const rows = await db.query<{ id: string; deletion_requested_at: Date | null; email_verified_at: Date | null }>(
         'SELECT id, deletion_requested_at, email_verified_at FROM identity.users WHERE realm = $1 AND email = $2',

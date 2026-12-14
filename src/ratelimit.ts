@@ -30,7 +30,19 @@ export interface RateLimitRule {
 }
 
 export type RateLimitAction =
-  'signup' | 'login' | 'password_reset' | 'verification_resend' | 'mfa_verify' | 'passkey_auth' | 'magic_link';
+  | 'signup'
+  | 'login'
+  | 'password_reset'
+  | 'verification_resend'
+  | 'mfa_verify'
+  | 'passkey_auth'
+  | 'magic_link'
+  | 'password_check'
+  | AddressAction;
+
+/** The per-address budgets: one bucket per client address, across every account it names. */
+export type AddressAction =
+  'signup_address' | 'login_address' | 'password_reset_address' | 'verification_resend_address' | 'magic_link_address';
 
 export type RateLimitRules = Record<RateLimitAction | 'default', RateLimitRule>;
 
@@ -38,9 +50,20 @@ const MINUTE = 60_000;
 const HOUR = 60 * MINUTE;
 
 /**
- * Sane defaults. Signup and reset are keyed by address (and IP when the host
- * passes one); login by address + IP together, so an attacker cannot lock a
- * victim out from a distance nor spray one IP across many accounts freely.
+ * Sane defaults. Each path has TWO budgets when the host passes an address.
+ *
+ * The first is keyed by email + IP together, so a distant attacker cannot
+ * lock one victim out. On its own that leaves a hole: every new email is a new
+ * bucket, so one address could try ten passwords against EVERY account, or
+ * have the reset mail sent to any number of strangers. The `_address` budgets
+ * close it: one bucket per client address across every account it names, set
+ * well above what an office behind one address needs. An IPv6 client is
+ * counted by its /64 (`addressBucket`), or a single subscriber would have
+ * 2^64 buckets to rotate through.
+ *
+ * `password_check` is per account: wrong guesses at the CURRENT password from
+ * a signed-in session (changePassword), which used to be unmetered, so a
+ * stolen session cookie could be turned into the password itself.
  */
 export const DEFAULT_RATE_LIMITS: RateLimitRules = {
   signup: { limit: 10, windowMs: HOUR },
@@ -50,6 +73,12 @@ export const DEFAULT_RATE_LIMITS: RateLimitRules = {
   mfa_verify: { limit: 10, windowMs: MINUTE },
   passkey_auth: { limit: 20, windowMs: MINUTE },
   magic_link: { limit: 5, windowMs: HOUR },
+  password_check: { limit: 10, windowMs: 15 * MINUTE },
+  signup_address: { limit: 30, windowMs: HOUR },
+  login_address: { limit: 60, windowMs: 5 * MINUTE },
+  password_reset_address: { limit: 20, windowMs: HOUR },
+  verification_resend_address: { limit: 20, windowMs: HOUR },
+  magic_link_address: { limit: 20, windowMs: HOUR },
   default: { limit: 60, windowMs: MINUTE },
 };
 
@@ -64,6 +93,40 @@ export const withDefaults = (rules?: Partial<RateLimitRules>): RateLimitRules =>
  *  in a normalised email, so `a@x|1.2.3.4` cannot be confused with another pair. */
 export const limiterKey = (action: RateLimitAction, ...parts: readonly (string | null | undefined)[]): string =>
   `${action}:${parts.filter((p): p is string => typeof p === 'string' && p.length > 0).join('|')}`;
+
+/**
+ * What a client address is counted as. IPv4 is itself. IPv6 is its /64: the
+ * unit an ISP hands one subscriber, who can otherwise pick a fresh address,
+ * and so a fresh bucket, for every request. An IPv4-mapped IPv6 address
+ * (`::ffff:1.2.3.4`) is counted as the IPv4 address it carries. Anything that
+ * does not parse is used as it came, so an odd value shares one bucket rather
+ * than escaping the limit.
+ */
+export function addressBucket(address: string): string {
+  const raw = address
+    .trim()
+    .toLowerCase()
+    .replace(/^\[|\]$/g, '')
+    .replace(/%.*$/, '');
+  if (!raw.includes(':')) return raw;
+  const mapped = /^(?:::ffff:|0:0:0:0:0:ffff:)(\d{1,3}(?:\.\d{1,3}){3})$/.exec(raw);
+  if (mapped?.[1]) return mapped[1];
+  const [head = '', tail, ...rest] = raw.split('::');
+  if (rest.length > 0) return raw;
+  const left = head === '' ? [] : head.split(':');
+  const right = tail === undefined || tail === '' ? [] : tail.split(':');
+  // A trailing dotted quad stands for two groups.
+  const width = (groups: string[]) => groups.length + (groups.at(-1)?.includes('.') ? 1 : 0);
+  const missing = 8 - width(left) - width(right);
+  if (tail === undefined ? missing !== 0 : missing < 1) return raw;
+  const groups = [...left, ...Array<string>(tail === undefined ? 0 : missing).fill('0'), ...right].slice(0, 4);
+  if (groups.length < 4 || groups.some((g) => !/^[0-9a-f]{1,4}$/.test(g))) return raw;
+  return `${groups.map((g) => g.replace(/^0+(?=.)/, '')).join(':')}::/64`;
+}
+
+/** The key of an address budget, or null when the host passed no address. */
+export const addressKey = (action: AddressAction, address: string | null | undefined): string | null =>
+  typeof address === 'string' && address.trim().length > 0 ? `${action}:${addressBucket(address)}` : null;
 
 const retryAfter = (rule: RateLimitRule, tokens: number, cost: number): number =>
   Math.max(1, Math.ceil(((cost - tokens) * rule.windowMs) / rule.limit));

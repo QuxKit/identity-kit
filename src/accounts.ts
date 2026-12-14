@@ -11,7 +11,7 @@ import { type Credentials, passwordProblemAsync } from './credentials.ts';
 import { IdentityError } from './errors.ts';
 import { deleteEventsFor, recordEvent } from './events.ts';
 import type { Mailer } from './mail.ts';
-import { limiterKey, type RateLimiter } from './ratelimit.ts';
+import { type AddressAction, addressKey, limiterKey, type RateLimiter } from './ratelimit.ts';
 import { realmOf, realmSubject } from './realm.ts';
 import { revokeUserRefreshFamilies } from './refresh-families.ts';
 import { assertRegistrationAllowed } from './registration.ts';
@@ -154,6 +154,12 @@ export function createAccounts(deps: AccountsDeps): Accounts {
     if (!decision.allowed) throw new IdentityError({ code: 'rate_limited', retryAfterMs: decision.retryAfterMs, key });
   };
 
+  /** The per-address budget, asked before the per-account one so a limited address spends nothing else. */
+  const limitAddress = async (action: AddressAction, address: string | null | undefined): Promise<void> => {
+    const key = addressKey(action, address);
+    if (key) await limit(key);
+  };
+
   // Incremented in place and read back, never read-then-written: two wrong
   // passwords arriving together must both count, or backoff can be held off
   // indefinitely by keeping the requests concurrent.
@@ -203,6 +209,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       const problem = await passwordProblemAsync(config, input.password);
       if (problem) throw new IdentityError({ code: 'weak_password', reason: problem });
 
+      await limitAddress('signup_address', input.ipAddress);
       await limit(limiterKey('signup', subject(email), input.ipAddress));
 
       const existing = await findByEmail(email);
@@ -270,6 +277,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       const email = normaliseEmail(input.email);
       // Address + IP together: neither a distant attacker locking one victim
       // out, nor one IP spraying many accounts, gets an unmetered budget.
+      await limitAddress('login_address', meta.ipAddress);
       await limit(limiterKey('login', subject(email), meta.ipAddress));
       const user = await findByEmail(email);
 
@@ -333,6 +341,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
      */
     async resendVerification(rawEmail, meta = {}) {
       const email = normaliseEmail(rawEmail);
+      await limitAddress('verification_resend_address', meta.ipAddress);
       await limit(limiterKey('verification_resend', subject(email), meta.ipAddress));
       const user = await findByEmail(email);
       // Only an unverified account gets a link, and only at its own address; a
@@ -346,6 +355,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
 
     async requestPasswordReset(rawEmail, meta = {}) {
       const email = normaliseEmail(rawEmail);
+      await limitAddress('password_reset_address', meta.ipAddress);
       await limit(limiterKey('password_reset', subject(email), meta.ipAddress));
       const user = await findByEmail(email);
       if (!user) {
@@ -434,6 +444,10 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       const user = rows[0];
       if (!user?.password_hash) throw new IdentityError({ code: 'no_password' });
 
+      // Metered per account, before the hash is checked: a signed-in session is
+      // not proof of the password, and without this a stolen cookie could guess
+      // at it as fast as argon2 allows, then change it and sign the owner out.
+      await limit(limiterKey('password_check', userId));
       const ok = await credentials.verifyPassword(user.password_hash, current, user.pepper_version);
       if (!ok) throw new IdentityError({ code: 'bad_credentials' });
 
