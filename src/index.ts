@@ -41,6 +41,7 @@ export type {
 export {
   addressBucket,
   addressKey,
+  BACKOFF_MEMORY_MS,
   createMemoryRateLimiter,
   createPgRateLimiter,
   DEFAULT_RATE_LIMITS,

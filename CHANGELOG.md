@@ -6,6 +6,28 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Upgrading (login backoff, #53)
+
+- **Apply `sql/016_login_backoff.sql`.** It is required: `login` reads and
+  writes `identity.login_backoff`.
+- **Pass `meta.ipAddress` to `login`.** The backoff is now per (address,
+  client). Without a client address every caller is one client, and a
+  stranger can hold an owner out again.
+
+### Security
+
+- **A stranger can no longer lock an owner out (#53).** The wrong-password
+  backoff lived on the account and was checked before the password: about
+  fifteen wrong guesses reached the fifteen-minute cap, one more each time it
+  lapsed kept it there, and the owner's right password was answered as a
+  wrong one until they reset it. It is now kept per (address, client network
+  address), so it slows the client that typed the wrong passwords. It is
+  forgotten a day after the last failure, and an unknown address waits
+  exactly like a known one, so the wait no longer says an account exists.
+  `users.locked_until` is still honoured as a host-set lock but never
+  written; `users.failed_logins` still counts. New
+  `identity.clearLoginBackoff(userId)`; `sweepExpired` reports `loginBackoff`.
+
 ### Upgrading (December 2026 hardening)
 
 Three things a host has to do, or check, before taking this build:

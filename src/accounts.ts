@@ -11,7 +11,14 @@ import { type Credentials, passwordProblemAsync } from './credentials.ts';
 import { IdentityError } from './errors.ts';
 import { deleteEventsFor, recordEvent } from './events.ts';
 import type { Mailer } from './mail.ts';
-import { type AddressAction, addressKey, limiterKey, type RateLimiter } from './ratelimit.ts';
+import {
+  type AddressAction,
+  addressBucket,
+  addressKey,
+  BACKOFF_MEMORY_MS,
+  limiterKey,
+  type RateLimiter,
+} from './ratelimit.ts';
 import { realmOf, realmSubject } from './realm.ts';
 import { revokeUserRefreshFamilies } from './refresh-families.ts';
 import { assertRegistrationAllowed } from './registration.ts';
@@ -38,9 +45,10 @@ const RESET_TTL_S = 15 * 60;
 const DELETION_GRACE_MS = 7 * 24 * 60 * 60 * 1000;
 const UNVERIFIED_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** After this many consecutive failures the wait starts doubling. Backoff, not
- *  a hard lock: a hard per-account lock is a DoS anyone who knows an address can
- *  point at its owner. */
+/** After this many consecutive failures FROM ONE CLIENT the wait starts
+ *  doubling. Backoff, not a hard lock, and per (address, client), not per
+ *  account: a per-account lock checked before the password is a DoS anyone
+ *  who knows an address can point at its owner (issue #53, sql/016). */
 const BACKOFF_AFTER = 5;
 const BACKOFF_CAP_MS = 15 * 60 * 1000;
 
@@ -103,6 +111,12 @@ export interface Accounts {
   cancelDeletion(token: string, now?: Date): Promise<boolean>;
   purgeUnverified(now?: Date): Promise<number>;
   purgeDeleted(now?: Date): Promise<number>;
+  /**
+   * End every wrong-password backoff on an account, from every client: for an
+   * operator handing somebody a new password, who means to let them in now.
+   * A reset link does this itself.
+   */
+  clearLoginBackoff(userId: UserId): Promise<void>;
 }
 
 interface UserRow {
@@ -201,30 +215,64 @@ export function createAccounts(deps: AccountsDeps): Accounts {
     await revokeUserRefreshFamilies(tx, userId, 'account', now);
   };
 
+  /** The caller's network address as the backoff keys it: an IPv6 client by
+   *  its /64, like the rate limiter; '' when the host passed none, which makes
+   *  every caller one client and the backoff per address again. */
+  const clientOf = (ip: string | null | undefined): string =>
+    typeof ip === 'string' && ip.trim().length > 0 ? addressBucket(ip) : '';
+
+  /** When this client may next try this address, if it is waiting. */
+  const backoffUntil = async (subj: string, client: string, now: Date): Promise<Date | null> => {
+    const rows = await db.query<{ locked_until: Date | null }>(
+      'SELECT locked_until FROM identity.login_backoff WHERE subject = $1 AND client = $2',
+      [subj, client],
+    );
+    const until = rows[0]?.locked_until;
+    return until && until > now ? until : null;
+  };
+
   // Incremented in place and read back, never read-then-written: two wrong
   // passwords arriving together must both count, or backoff can be held off
-  // indefinitely by keeping the requests concurrent.
-  const recordFailure = async (userId: UserId, now: Date): Promise<void> => {
-    const rows = await db.query<{ failed_logins: number }>(
-      `UPDATE identity.users SET failed_logins = failed_logins + 1, last_failed_at = $2
-        WHERE id = $1 RETURNING failed_logins`,
-      [userId, now],
+  // indefinitely by keeping the requests concurrent. Per (address, client):
+  // the run slows the client that typed it, never the owner somewhere else.
+  const recordFailure = async (userId: UserId | null, subj: string, client: string, now: Date): Promise<void> => {
+    if (userId) {
+      // Still counted on the account, for hosts that show it. Never a lock.
+      await db.query('UPDATE identity.users SET failed_logins = failed_logins + 1, last_failed_at = $2 WHERE id = $1', [
+        userId,
+        now,
+      ]);
+    }
+    const rows = await db.query<{ failures: number }>(
+      `INSERT INTO identity.login_backoff AS b (subject, client, failures, last_failed_at)
+       VALUES ($1, $2, 1, $3)
+       ON CONFLICT (subject, client) DO UPDATE
+         SET failures = CASE WHEN b.last_failed_at <= $4 THEN 1 ELSE b.failures + 1 END,
+             locked_until = CASE WHEN b.last_failed_at <= $4 THEN NULL ELSE b.locked_until END,
+             last_failed_at = $3
+       RETURNING failures`,
+      [subj, client, now, new Date(now.getTime() - BACKOFF_MEMORY_MS)],
     );
-    const failedLogins = rows[0]?.failed_logins ?? 0;
-    const overshoot = failedLogins - BACKOFF_AFTER;
+    const failures = rows[0]?.failures ?? 0;
+    const overshoot = failures - BACKOFF_AFTER;
     if (overshoot < 0) return;
     const lockedUntil = new Date(now.getTime() + Math.min(1000 * 2 ** overshoot, BACKOFF_CAP_MS));
     // Only ever push the lock later, so a slower concurrent failure cannot pull
     // an already-longer lock back in.
     await db.query(
-      `UPDATE identity.users SET locked_until = GREATEST(COALESCE(locked_until, $2), $2)
-        WHERE id = $1`,
-      [userId, lockedUntil],
+      `UPDATE identity.login_backoff SET locked_until = GREATEST(COALESCE(locked_until, $3), $3)
+        WHERE subject = $1 AND client = $2`,
+      [subj, client, lockedUntil],
     );
   };
 
-  const clearFailures = (userId: UserId) =>
-    db.query('UPDATE identity.users SET failed_logins = 0, locked_until = NULL WHERE id = $1', [userId]);
+  /** A right password from this client ends this client's run. Another
+   *  client's run stands: the owner signing in must not hand a stranger who
+   *  was guessing a fresh start. */
+  const clearFailures = async (userId: UserId, subj: string, client: string): Promise<void> => {
+    await db.query('UPDATE identity.users SET failed_logins = 0 WHERE id = $1', [userId]);
+    await db.query('DELETE FROM identity.login_backoff WHERE subject = $1 AND client = $2', [subj, client]);
+  };
 
   return {
     /**
@@ -322,24 +370,44 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       await limitAddress('login_address', meta.ipAddress);
       await limit(limiterKey('login', subject(email), meta.ipAddress));
       const user = await findByEmail(email);
+      const subj = subject(email);
+      const client = clientOf(meta.ipAddress);
+
+      // Waiting is decided for this client and this address, before anything
+      // about the account: an address nobody has waits exactly as one in use
+      // does, so the sixth wrong try says nothing about which it is. A lock a
+      // host put on the account itself (`users.locked_until`) still stops
+      // everybody; the kit no longer writes one.
+      const clientLock = await backoffUntil(subj, client, now);
+      const accountLock = user?.locked_until && user.locked_until > now ? user.locked_until : null;
+      const until =
+        clientLock && accountLock ? (clientLock > accountLock ? clientLock : accountLock) : (clientLock ?? accountLock);
+      if (until) {
+        // Still burn the work: an instant return while waiting would time it.
+        await credentials.verifyAgainstDummy(input.password);
+        if (user) {
+          await recordEvent(db, {
+            userId: user.id,
+            kind: 'login_failed',
+            meta,
+            at: now,
+            metadata: { reason: 'backoff' },
+          });
+        }
+        return { kind: 'backoff', retryAfterSeconds: Math.ceil((until.getTime() - now.getTime()) / 1000) };
+      }
 
       if (!user?.password_hash) {
         await credentials.verifyAgainstDummy(input.password);
+        await recordFailure(null, subj, client, now);
         return { kind: 'failed' };
       }
       const failed = (reason: string) =>
         recordEvent(db, { userId: user.id, kind: 'login_failed', meta, at: now, metadata: { reason } });
-      if (user.locked_until && user.locked_until > now) {
-        // Still burn the work — an instant return while locked leaks that the
-        // account exists and is under attack.
-        await credentials.verifyAgainstDummy(input.password);
-        await failed('backoff');
-        return { kind: 'backoff', retryAfterSeconds: Math.ceil((user.locked_until.getTime() - now.getTime()) / 1000) };
-      }
 
       const ok = await credentials.verifyPassword(user.password_hash, input.password, user.pepper_version);
       if (!ok) {
-        await recordFailure(user.id, now);
+        await recordFailure(user.id, subj, client, now);
         await failed('bad_password');
         return { kind: 'failed' };
       }
@@ -350,12 +418,12 @@ export function createAccounts(deps: AccountsDeps): Accounts {
       // A suspended account is one of these too (src/standing.ts): the same
       // generic failure, so the password door says nothing about it either.
       if (!user.email_verified_at || user.deletion_requested_at || user.suspended_at) {
-        await clearFailures(user.id);
+        await clearFailures(user.id, subj, client);
         await failed(user.suspended_at ? 'suspended' : user.deletion_requested_at ? 'deletion_pending' : 'unverified');
         return { kind: 'failed' };
       }
 
-      await clearFailures(user.id);
+      await clearFailures(user.id, subj, client);
 
       if (credentials.needsRehash(user.password_hash, user.pepper_version)) {
         // The one moment the plaintext is available.
@@ -460,6 +528,9 @@ export function createAccounts(deps: AccountsDeps): Accounts {
             WHERE id = $1 RETURNING email`,
           [row.user_id, passwordHash, config.pepperVersion, now],
         );
+        // A reset proves the address: every client's backoff on it ends.
+        // biome-ignore lint/style/noNonNullAssertion: UPDATE … RETURNING on the row the token named
+        await tx.query('DELETE FROM identity.login_backoff WHERE subject = $1', [subject(updated[0]!.email)]);
         await tx.query('DELETE FROM identity.sessions WHERE user_id = $1', [row.user_id]);
         await dropOutstandingLinks(tx, row.user_id);
         // A phone app's refresh token is a session by another name.
@@ -632,6 +703,15 @@ export function createAccounts(deps: AccountsDeps): Accounts {
         rows.map((r) => r.id),
       );
       return rows.length;
+    },
+
+    async clearLoginBackoff(userId) {
+      const rows = await db.query<{ email: string }>(
+        'UPDATE identity.users SET failed_logins = 0, locked_until = NULL WHERE id = $1 AND realm = $2 RETURNING email',
+        [userId, realm],
+      );
+      const email = rows[0]?.email;
+      if (email) await db.query('DELETE FROM identity.login_backoff WHERE subject = $1', [subject(email)]);
     },
   };
 }
