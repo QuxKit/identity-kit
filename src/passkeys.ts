@@ -38,6 +38,7 @@ import { createPgRateLimiter, limiterKey, type RateLimiter } from './ratelimit.t
 import { realmOf } from './realm.ts';
 import { DEFAULT_REAUTH_WINDOW_MS, type EnrolmentProof, requireRecentAuth } from './reauth.ts';
 import { finishLogin } from './session-login.ts';
+import { sessionLifetimes } from './sessions.ts';
 import { unavailable } from './standing.ts';
 import { sha256 } from './tokens.ts';
 import type { Clock, IdentityConfig, Logger, MailSender, SessionMeta, SqlExecutor, UserId } from './types.ts';
@@ -158,6 +159,7 @@ export function createPasskeys(opts: PasskeysOptions): Passkeys {
   const requireUV = userVerification !== 'discouraged';
   const reauthWindowMs = config.reauthWindowMs ?? DEFAULT_REAUTH_WINDOW_MS;
   const realm = realmOf(config);
+  const lifetimes = sessionLifetimes(config);
   const origins = Array.isArray(rp.origin) ? rp.origin : [rp.origin];
 
   const rateLimiter = opts.rateLimiter === undefined ? createPgRateLimiter({ db, clock }) : opts.rateLimiter;
@@ -412,7 +414,7 @@ export function createPasskeys(opts: PasskeysOptions): Passkeys {
         newCounter,
         now,
       ]);
-      return finishLogin(db, mailer, user.id, user.email, meta, now, opts.logger, 'passkey');
+      return finishLogin(db, mailer, user.id, user.email, meta, now, opts.logger, 'passkey', lifetimes);
     },
 
     async list(userId) {

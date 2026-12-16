@@ -23,7 +23,7 @@ import { createPgRateLimiter, limiterKey, type RateLimiter } from './ratelimit.t
 import { realmOf } from './realm.ts';
 import { DEFAULT_REAUTH_WINDOW_MS, type EnrolmentProof, requireRecentAuth } from './reauth.ts';
 import { finishLogin } from './session-login.ts';
-import { revokeAllSessions, rotateSession } from './sessions.ts';
+import { revokeAllSessions, rotateSession, sessionLifetimes } from './sessions.ts';
 import { expiresIn, issueToken, sha256 } from './tokens.ts';
 import type {
   Clock,
@@ -177,6 +177,7 @@ export function createMfa(opts: MfaOptions): Mfa {
   keyring.set(totp.keyVersion, key);
   const reauthWindowMs = config.reauthWindowMs ?? DEFAULT_REAUTH_WINDOW_MS;
   const realm = realmOf(config);
+  const lifetimes = sessionLifetimes(config);
 
   const seal = (secretBase32: string): { cipher: Buffer; iv: Buffer; tag: Buffer } => {
     const iv = randomBytes(12);
@@ -470,7 +471,7 @@ export function createMfa(opts: MfaOptions): Mfa {
         return spent.length > 0;
       });
       if (!won) return { kind: 'failed' };
-      return finishLogin(db, mailer, pending.userId, email, meta, now, opts.logger, 'totp');
+      return finishLogin(db, mailer, pending.userId, email, meta, now, opts.logger, 'totp', lifetimes);
     },
 
     async verifyRecoveryCode(pendingToken, code, meta = {}, now = clock()) {
@@ -517,7 +518,7 @@ export function createMfa(opts: MfaOptions): Mfa {
       await mailer
         .recoveryCodeUsed(email, unused.length - 1)
         .catch((e) => warn(`recovery-code mail failed: ${String(e)}`));
-      return finishLogin(db, mailer, pending.userId, email, meta, now, opts.logger, 'recovery_code');
+      return finishLogin(db, mailer, pending.userId, email, meta, now, opts.logger, 'recovery_code', lifetimes);
     },
 
     async remainingRecoveryCodes(userId) {

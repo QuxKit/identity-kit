@@ -48,6 +48,12 @@ export type UserId = string;
  * The pepper is the one secret that must live with the application and never in
  * the database: it is what keeps a stolen backup from being offline-cracked.
  */
+/** See `IdentityConfig.sessionLifetime`. Either part may be omitted. */
+export interface SessionLifetime {
+  idleMs?: number;
+  absoluteMs?: number;
+}
+
 export interface IdentityConfig {
   /** HMAC-SHA-256 key peppered into every password before argon2. Keep it out of
    *  the database and out of the backup. */
@@ -78,6 +84,18 @@ export interface IdentityConfig {
    * cookie.
    */
   rotateSessions?: boolean;
+  /**
+   * How long a session lasts. `idleMs` is the window that slides while the
+   * session is used (default fourteen days); `absoluteMs` is the end no use can
+   * move (default thirty days), because a session refreshed for ever is a
+   * session never revoked. Set them for what the host is: a mail app on a
+   * phone wants longer than a console. `absoluteMs` must be at least `idleMs`
+   * and at most 400 days, the most a browser keeps a cookie; anything else is
+   * refused when the instance is made (`invalid_config`). Give the opt-in
+   * modules (`/mfa`, `/passkeys`, `/magic`) the same config, or the sessions
+   * they make keep the defaults.
+   */
+  sessionLifetime?: SessionLifetime;
   /** How recent a session's credential proof must be for MFA enrolment via a
    *  session token. Default ten minutes. */
   reauthWindowMs?: number;

@@ -70,6 +70,13 @@ proxy of your own in front, pass their number.
 
 ### Added
 
+- **`config.sessionLifetime: { idleMs?, absoluteMs? }`.** A host chooses how
+  long a session lasts instead of taking 14 days idle and 30 absolute, which
+  stay the defaults. The absolute end must be at least the idle window and at
+  most 400 days; anything else is `invalid_config` when the instance (or
+  `/mfa`, `/passkeys`, `/magic`) is made. `createSession` and `finishLogin` take
+  the lifetimes as a new last argument; `sessionLifetimes(config)` works them
+  out. Issue #56.
 - **`identity.suspend(userId, reason?)` / `identity.unsuspend(userId)`**
   (`sql/015_suspension.sql`, **required**). The only way to stop an account used
   to be `locked_until`, the wrong-password backoff, which a reset link cleared

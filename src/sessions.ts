@@ -18,9 +18,44 @@ import { mayAct, standingOf } from './standing.ts';
 import { issueToken, sha256 } from './tokens.ts';
 import type { IdentityConfig, ResolvedSession, SessionMeta, SessionSummary, SqlExecutor, UserId } from './types.ts';
 
-/** A session refreshed forever is a session never revoked. */
+/** A session refreshed forever is a session never revoked. These are the
+ *  defaults; a host sets its own in `config.sessionLifetime`. */
 export const ABSOLUTE_LIFETIME_MS = 30 * 24 * 60 * 60 * 1000;
 export const IDLE_LIFETIME_MS = 14 * 24 * 60 * 60 * 1000;
+/** The most a browser keeps a cookie (RFC 6265bis caps Max-Age at 400 days),
+ *  so a longer session would outlive the cookie that carries it. */
+export const MAX_ABSOLUTE_LIFETIME_MS = 400 * 24 * 60 * 60 * 1000;
+/** Shorter than this and the sliding renewal would write on most requests. */
+export const MIN_IDLE_LIFETIME_MS = 5 * 60 * 1000;
+
+/** A session's two lifetimes, both decided. */
+export interface Lifetimes {
+  idleMs: number;
+  absoluteMs: number;
+}
+
+/**
+ * The lifetimes a config asks for, with the defaults filled in. Throws
+ * `invalid_config` for a lifetime that is not a whole number of milliseconds,
+ * an idle window under five minutes, an absolute end before the idle window
+ * or past 400 days. Called when an instance is made, so a bad value fails at
+ * startup, not on somebody's sign-in.
+ */
+export function sessionLifetimes(config?: Pick<IdentityConfig, 'sessionLifetime'>): Lifetimes {
+  const idleMs = config?.sessionLifetime?.idleMs ?? IDLE_LIFETIME_MS;
+  const absoluteMs = config?.sessionLifetime?.absoluteMs ?? Math.max(ABSOLUTE_LIFETIME_MS, idleMs);
+  const refuse = (reason: string): never => {
+    throw new IdentityError({ code: 'invalid_config', reason: `sessionLifetime: ${reason}` });
+  };
+  if (!Number.isSafeInteger(idleMs) || !Number.isSafeInteger(absoluteMs)) {
+    refuse('idleMs and absoluteMs are whole numbers of milliseconds');
+  }
+  if (idleMs < MIN_IDLE_LIFETIME_MS) refuse('idleMs is at least five minutes');
+  if (absoluteMs < idleMs) refuse('absoluteMs is at least idleMs');
+  if (absoluteMs > MAX_ABSOLUTE_LIFETIME_MS)
+    refuse('absoluteMs is at most 400 days, the most a browser keeps a cookie');
+  return { idleMs, absoluteMs };
+}
 
 interface SessionRow {
   token_hash: string;
@@ -37,6 +72,9 @@ export interface ResolveOptions {
   /** Only a session whose user is in this realm resolves (sql/010_realms.sql).
    *  Omitted means the default realm, `''`. */
   realm?: string;
+  /** The idle window a renewal slides to. Omitted means the default,
+   *  fourteen days. */
+  idleMs?: number;
 }
 
 export async function createSession(
@@ -44,10 +82,13 @@ export async function createSession(
   userId: UserId,
   meta: SessionMeta,
   now: Date,
+  /** The host's lifetimes (`sessionLifetimes(config)`). Omitted means the
+   *  defaults. */
+  lifetimes: Lifetimes = sessionLifetimes(),
 ): Promise<{ token: string; expiresAt: Date }> {
   const { plaintext, hash } = issueToken();
-  const expiresAt = new Date(now.getTime() + IDLE_LIFETIME_MS);
-  const absoluteExpiresAt = new Date(now.getTime() + ABSOLUTE_LIFETIME_MS);
+  const expiresAt = new Date(now.getTime() + lifetimes.idleMs);
+  const absoluteExpiresAt = new Date(now.getTime() + lifetimes.absoluteMs);
 
   // No session for an account that may not act (src/standing.ts). Decided in
   // the INSERT itself, so there is no moment between a check and the row in
@@ -152,8 +193,9 @@ export async function resolveSession(
     authenticatedAt: row.authenticated_at,
   };
 
-  if (row.expires_at.getTime() - now.getTime() < IDLE_LIFETIME_MS / 2) {
-    const expiresAt = new Date(Math.min(now.getTime() + IDLE_LIFETIME_MS, row.absolute_expires_at.getTime()));
+  const idleMs = opts.idleMs ?? IDLE_LIFETIME_MS;
+  if (row.expires_at.getTime() - now.getTime() < idleMs / 2) {
+    const expiresAt = new Date(Math.min(now.getTime() + idleMs, row.absolute_expires_at.getTime()));
     await db.query('UPDATE identity.sessions SET expires_at = $2, last_seen_at = $3 WHERE token_hash = $1', [
       tokenHash,
       expiresAt,

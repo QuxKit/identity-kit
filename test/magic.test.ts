@@ -8,7 +8,7 @@ import { after, describe, it } from 'node:test';
 import { Secret, TOTP } from 'otpauth';
 
 import { IdentityError } from '../src/errors.ts';
-import { createIdentity, createMemoryRateLimiter, listEvents } from '../src/index.ts';
+import { createIdentity, createMemoryRateLimiter, listEvents, sha256 } from '../src/index.ts';
 import { createMagic } from '../src/magic.ts';
 import { createMfa } from '../src/mfa.ts';
 import { type Harness, one, SKIP_REASON, setupDatabase, testConfig, testTotpKey, tokenFrom } from './harness.ts';
@@ -70,6 +70,23 @@ describe('identity-kit/magic', { skip: harness === null ? SKIP_REASON : false },
     assert.equal(evs[1]?.ip, '192.0.2.4');
     // spent: a second consume is invalid
     assert.deepEqual(await magic.consume({ token }, meta, later(61_000)), { kind: 'invalid' });
+  });
+
+  it("a magic link's session takes the host's lifetimes too", async () => {
+    await verifiedUser('ml-long@example.com');
+    const config = { ...testConfig, sessionLifetime: { idleMs: 30 * 24 * 3600_000, absoluteMs: 90 * 24 * 3600_000 } };
+    const long = createMagic({ db: h.db, config, mail: h.mail, rateLimiter: null });
+    await long.request({ email: 'ml-long@example.com' }, T0);
+    const login = await long.consume({ token: tokenFrom(h.mail.first('ml-long@example.com').body) }, meta, T0);
+    if (login.kind !== 'session') return assert.fail('consume');
+    assert.equal(login.expiresAt.getTime(), T0.getTime() + 30 * 24 * 3600_000);
+    const row = one(
+      await h.db.query<{ absolute_expires_at: Date }>(
+        'SELECT absolute_expires_at FROM identity.sessions WHERE token_hash = $1',
+        [sha256(login.token)],
+      ),
+    );
+    assert.equal(row.absolute_expires_at.getTime(), T0.getTime() + 90 * 24 * 3600_000);
   });
 
   it('is enumeration-safe: unknown, unverified and deletion-pending addresses all accept and get the other mail', async () => {

@@ -50,7 +50,7 @@ export { DEFAULT_REALM, realmOf, realmSubject } from './realm.ts';
 export { assertRegistrationAllowed, registrationPolicy } from './registration.ts';
 export type { LoginMethod } from './session-login.ts';
 export { finishLogin } from './session-login.ts';
-export type { ResolveOptions, SweepOptions, SweepReport } from './sessions.ts';
+export type { Lifetimes, ResolveOptions, SweepOptions, SweepReport } from './sessions.ts';
 export {
   ABSOLUTE_LIFETIME_MS,
   clearedSessionCookie,
@@ -58,11 +58,14 @@ export {
   createSession,
   IDLE_LIFETIME_MS,
   listSessions,
+  MAX_ABSOLUTE_LIFETIME_MS,
+  MIN_IDLE_LIFETIME_MS,
   resolveSession,
   revokeAllSessions,
   revokeSession,
   rotateSession,
   sessionCookie,
+  sessionLifetimes,
   sweepExpired,
   sweepExpiredSessions,
 } from './sessions.ts';
@@ -82,6 +85,7 @@ export type {
   ResetResult,
   ResolvedSession,
   SecondFactor,
+  SessionLifetime,
   SessionMeta,
   SessionSummary,
   SignupInput,

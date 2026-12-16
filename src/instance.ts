@@ -23,6 +23,7 @@ import {
   rotateSession,
   type SweepReport,
   sessionCookie,
+  sessionLifetimes,
   sweepExpired,
   sweepExpiredSessions,
 } from './sessions.ts';
@@ -114,6 +115,7 @@ export function createIdentity(opts: IdentityOptions): Identity {
   const clock: Clock = opts.clock ?? (() => new Date());
   const credentials = createCredentials(config);
   const mailer = createMailer(config, opts.mail);
+  const { idleMs } = sessionLifetimes(config);
   const rateLimiter = opts.rateLimiter === undefined ? createPgRateLimiter({ db, clock }) : opts.rateLimiter;
   const accounts = createAccounts({
     db,
@@ -129,7 +131,7 @@ export function createIdentity(opts: IdentityOptions): Identity {
   return {
     ...accounts,
     resolveSession: (token, now) =>
-      resolveSession(db, token, now ?? clock(), { rotateOnRenewal: config.rotateSessions === true, realm }),
+      resolveSession(db, token, now ?? clock(), { rotateOnRenewal: config.rotateSessions === true, realm, idleMs }),
     rotateSession: (token, now) => rotateSession(db, sha256(token), now ?? clock(), { realm }),
     revokeSession: (tokenHash, meta) => revokeSession(db, tokenHash, meta, clock()),
     revokeAllSessions: (userId, except, meta) => revokeAllSessions(db, userId, except, meta, clock()),
