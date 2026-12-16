@@ -12,6 +12,7 @@
 
 import { IdentityError } from './errors.ts';
 import { DEFAULT_EVENT_RETENTION_MS, recordEvent, sweepEvents } from './events.ts';
+import { BACKOFF_MEMORY_MS } from './ratelimit.ts';
 import { realmOf } from './realm.ts';
 import { type FamilyRevocationReason, revokeUserRefreshFamilies } from './refresh-families.ts';
 import { mayAct, standingOf } from './standing.ts';
@@ -342,6 +343,9 @@ export interface SweepReport {
   webauthnChallenges: number;
   /** Expired magic-link tokens. 0 when 008 is not applied. */
   magicLinkTokens: number;
+  /** Wrong-password runs a day past their last failure and no longer
+   *  holding a client back. 0 when 016 is not applied. */
+  loginBackoff: number;
 }
 
 export interface SweepOptions {
@@ -392,6 +396,13 @@ export async function sweepExpired(db: SqlExecutor, now: Date, opts: SweepOption
       : 0,
     magicLinkTokens: (await exists('magic_link_tokens'))
       ? await count('DELETE FROM identity.magic_link_tokens WHERE expires_at <= $1 RETURNING token_hash', [now])
+      : 0,
+    loginBackoff: (await exists('login_backoff'))
+      ? await count(
+          `DELETE FROM identity.login_backoff
+            WHERE last_failed_at <= $1 AND (locked_until IS NULL OR locked_until <= $2) RETURNING subject`,
+          [new Date(now.getTime() - BACKOFF_MEMORY_MS), now],
+        )
       : 0,
   };
 }

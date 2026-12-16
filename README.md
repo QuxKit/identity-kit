@@ -105,7 +105,8 @@ if (result.kind === 'session') setCookie(identity.sessionCookie(result.token, re
 ```
 
 Apply the schema first: `psql -f node_modules/@quxkit/identity-kit/sql/001_identity.sql`,
-`sql/005_hardening.sql`, `sql/006_events.sql`, `sql/010_realms.sql` and `sql/015_suspension.sql` (all re-runnable;
+`sql/005_hardening.sql`, `sql/006_events.sql`, `sql/010_realms.sql`, `sql/015_suspension.sql` and
+`sql/016_login_backoff.sql` (all re-runnable;
 see [Schema](#schema)).
 
 `db` is any `SqlExecutor` — two methods, `query` and `transaction`. The `./pg`
@@ -134,10 +135,19 @@ way to "secure" — so the reasoning is in the code. The load-bearing parts:
 - **Reset tokens are burned on any use**, success or failure, in the same
   transaction as the password write — no replay out of a mail archive, no window
   left live by a recognised-failures-only rule.
-- **Lockout is exponential backoff, not a hard lock** — a hard per-account lock
-  is a denial-of-service anyone who knows an address can point at its owner.
-  The failure counter is incremented in place (`failed_logins + 1 … RETURNING`),
-  so concurrent wrong passwords all count.
+- **Wrong passwords slow the client that typed them, not the account** —
+  exponential backoff per (address, client network address), from the sixth
+  wrong try, capped at fifteen minutes and forgotten a day after the last one
+  (`sql/016_login_backoff.sql`). A per-account lock is a denial-of-service
+  anyone who knows an address can point at its owner, and it used to be one:
+  the owner's right password was refused while a stranger kept the account
+  waiting (#53). An address nobody has waits exactly as one in use does.
+  **Pass `meta.ipAddress` to `login`**: without it every caller is one client
+  and the backoff is per address again. A lock a host writes to
+  `users.locked_until` itself still stops everybody; the kit no longer writes
+  one. `clearLoginBackoff(userId)` ends every run on an account (a reset link
+  does it too). Counters are incremented in place, so concurrent wrong
+  passwords all count.
 - **A rate limiter sits in front of the expensive paths** — signup, login
   (keyed by address + IP), reset request, verification resend, MFA verify — and
   runs before any hashing, so a limited request costs the server nothing. See
@@ -902,7 +912,8 @@ adds `oidc_clients.backchannel_logout_uri`, who signed in where, and the logout
 outbox (required with `012`); `014_oidc_logout_receive.sql` adds the logout-token
 replay table (with `004`, for an app that receives back-channel logouts);
 `015_suspension.sql` adds `users.suspended_at` and `suspended_reason` (required by the core;
-see [Suspending an account](#suspending-an-account)).
+see [Suspending an account](#suspending-an-account)); `016_login_backoff.sql` adds `login_backoff`, the
+wrong-password backoff per (address, client) (required by the core).
 Everything else cascades on delete; every file is re-runnable,
 applied in order:
 

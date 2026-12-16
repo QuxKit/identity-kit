@@ -120,9 +120,17 @@ describe('identity-kit', { skip: harness === null ? SKIP_REASON : false }, () =>
     );
     assert.equal(row.failed_logins, N, 'no increment lost to a concurrent read-then-write');
     assert.ok(row.last_failed_at, 'last_failed_at is stamped');
+    assert.equal(row.locked_until, null, 'the account itself is never locked by wrong passwords');
+    const run = one(
+      await h.db.query<{ failures: number; locked_until: Date | null }>(
+        "SELECT failures, locked_until FROM identity.login_backoff WHERE subject = $1 AND client = ''",
+        ['con@example.com'],
+      ),
+    );
+    assert.equal(run.failures, N, 'nor in the run the backoff keeps');
     // 8 failures = 3 past the threshold; the lock is the longest one computed
     assert.ok(
-      row.locked_until && row.locked_until.getTime() - now.getTime() >= 4000,
+      run.locked_until && run.locked_until.getTime() - now.getTime() >= 4000,
       'lock reflects the highest count',
     );
     // and a correct password clears it once the lock lapses

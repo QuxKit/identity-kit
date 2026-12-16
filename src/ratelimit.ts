@@ -65,6 +65,11 @@ const HOUR = 60 * MINUTE;
  * a signed-in session (changePassword), which used to be unmetered, so a
  * stolen session cookie could be turned into the password itself.
  */
+/** A run of wrong passwords from one client is forgotten this long after its
+ *  last failure (sql/016_login_backoff.sql), so a typo months ago never makes
+ *  today's typo wait fifteen minutes. */
+export const BACKOFF_MEMORY_MS = 24 * 60 * 60 * 1000;
+
 export const DEFAULT_RATE_LIMITS: RateLimitRules = {
   signup: { limit: 10, windowMs: HOUR },
   login: { limit: 10, windowMs: 5 * MINUTE },
