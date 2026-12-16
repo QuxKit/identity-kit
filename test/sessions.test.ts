@@ -12,11 +12,14 @@ import {
   createIdentity,
   createSession,
   IDLE_LIFETIME_MS,
+  IdentityError,
   listSessions,
+  MAX_ABSOLUTE_LIFETIME_MS,
   resolveSession,
   revokeAllSessions,
   rotateSession,
   sessionCookie,
+  sessionLifetimes,
   sha256,
   sweepExpired,
   sweepExpiredSessions,
@@ -52,6 +55,52 @@ describe('cookie helpers (no database)', () => {
     assert.equal(
       clearedSessionCookie({ ...testConfig, cookieSecure: false }),
       'session=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0',
+    );
+  });
+});
+
+describe('session lifetimes (no database)', () => {
+  it('a config that sets nothing keeps 14 days idle and 30 absolute', () => {
+    assert.deepEqual(sessionLifetimes(), { idleMs: IDLE_LIFETIME_MS, absoluteMs: ABSOLUTE_LIFETIME_MS });
+    assert.deepEqual(sessionLifetimes(testConfig), { idleMs: IDLE_LIFETIME_MS, absoluteMs: ABSOLUTE_LIFETIME_MS });
+  });
+
+  it('a host sets either part; an idle window past 30 days lifts the default absolute with it', () => {
+    assert.deepEqual(sessionLifetimes({ sessionLifetime: { idleMs: 30 * DAY, absoluteMs: 90 * DAY } }), {
+      idleMs: 30 * DAY,
+      absoluteMs: 90 * DAY,
+    });
+    assert.deepEqual(sessionLifetimes({ sessionLifetime: { idleMs: 45 * DAY } }), {
+      idleMs: 45 * DAY,
+      absoluteMs: 45 * DAY,
+    });
+    assert.deepEqual(sessionLifetimes({ sessionLifetime: { absoluteMs: 60 * DAY } }), {
+      idleMs: IDLE_LIFETIME_MS,
+      absoluteMs: 60 * DAY,
+    });
+  });
+
+  it('refuses an absolute end before the idle window, past 400 days, a tiny idle window or a fraction', () => {
+    const refused = (lifetime: { idleMs?: number; absoluteMs?: number }) =>
+      assert.throws(
+        () => sessionLifetimes({ sessionLifetime: lifetime }),
+        (e: unknown) => e instanceof IdentityError && e.code === 'invalid_config',
+      );
+    refused({ idleMs: 30 * DAY, absoluteMs: 20 * DAY });
+    refused({ absoluteMs: MAX_ABSOLUTE_LIFETIME_MS + 1 });
+    refused({ idleMs: 60_000 });
+    refused({ idleMs: 1.5 * DAY + 0.5 });
+    refused({ absoluteMs: Number.NaN });
+    // made at startup, not at somebody's sign-in
+    assert.throws(
+      () =>
+        createIdentity({
+          db: {} as never,
+          mail: {} as never,
+          rateLimiter: null,
+          config: { ...testConfig, sessionLifetime: { absoluteMs: -1 } },
+        }),
+      (e: unknown) => e instanceof IdentityError && e.code === 'invalid_config',
     );
   });
 });
@@ -102,6 +151,30 @@ describe('sessions', { skip: harness === null ? SKIP_REASON : false }, () => {
       );
     }
     assert.equal(await resolveSession(db, token, at(ABSOLUTE_LIFETIME_MS)), null, 'dead at 30 days');
+  });
+
+  it("a host's lifetimes: a login lasts its idle window, slides by it, and ends at its absolute end", async () => {
+    const id = createIdentity({
+      db,
+      config: { ...testConfig, sessionLifetime: { idleMs: 30 * DAY, absoluteMs: 90 * DAY } },
+      mail: h.mail,
+      rateLimiter: null,
+    });
+    h.mail.clear();
+    await id.signup({ email: 'long@example.com', password: 'a long-lived password' });
+    await id.verifyEmail(tokenFrom(h.mail.first('long@example.com').body));
+    const login = await id.login({ email: 'long@example.com', password: 'a long-lived password' }, {}, T0);
+    if (login.kind !== 'session') return assert.fail('login');
+    assert.equal(login.expiresAt.getTime(), at(30 * DAY).getTime(), 'the cookie the host sets lasts 30 days');
+
+    // 20 days on, past halfway: slides to now + 30 days, where the default would give 14
+    const slid = await id.resolveSession(login.token, at(20 * DAY));
+    assert.equal(slid?.expiresAt.getTime(), at(50 * DAY).getTime());
+    assert.equal(slid?.absoluteExpiresAt.getTime(), at(90 * DAY).getTime());
+
+    // used every three weeks, still signed in at day 89, gone at day 90
+    for (const day of [41, 62, 83, 89]) assert.ok(await id.resolveSession(login.token, at(day * DAY)), `day ${day}`);
+    assert.equal(await id.resolveSession(login.token, at(90 * DAY)), null, 'the absolute end still holds');
   });
 
   it('listSessions shows metadata, never tokens, most recent first', async () => {

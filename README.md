@@ -142,6 +142,13 @@ way to "secure" — so the reasoning is in the code. The load-bearing parts:
   (keyed by address + IP), reset request, verification resend, MFA verify — and
   runs before any hashing, so a limited request costs the server nothing. See
   [Rate limiting](#rate-limiting).
+- **Sessions end** — fourteen days without use, and thirty days after sign-in
+  however often they are used. A host sets its own with
+  `sessionLifetime: { idleMs, absoluteMs }` (absolute at least idle, at most
+  400 days, the most a browser keeps a cookie); a bad value is refused when the
+  instance is made. Give `/mfa`, `/passkeys` and `/magic` the same config. The
+  idle window slides on `resolveSession`, so a host that wants the browser to
+  keep the cookie as long must set it again with the renewed `expiresAt`.
 - **Sessions can rotate** — `rotateSession(token)` gives a live session a fresh
   identifier; with `rotateSessions: true` the sliding renewal and a password or
   MFA change on the current session rotate it automatically. See

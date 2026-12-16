@@ -9,7 +9,7 @@
 
 import { recordEvent } from './events.ts';
 import type { Mailer } from './mail.ts';
-import { createSession } from './sessions.ts';
+import { createSession, type Lifetimes } from './sessions.ts';
 import type { Logger, SessionMeta, SqlExecutor, UserId } from './types.ts';
 
 /** How a login was completed. */
@@ -26,6 +26,9 @@ export async function finishLogin(
   /** Which credential completed the login — recorded on the `login_succeeded`
    *  event. */
   via: LoginMethod = 'password',
+  /** The host's lifetimes (`sessionLifetimes(config)`). Omitted means the
+   *  defaults. */
+  lifetimes?: Lifetimes,
 ): Promise<{ kind: 'session'; token: string; expiresAt: Date }> {
   // Checked before the session is created, or the session we are about to create
   // is itself the prior sighting and no notification is ever sent.
@@ -41,7 +44,7 @@ export async function finishLogin(
 
   // A fresh identifier, always — no pre-authentication session exists for an
   // attacker to plant, which is the cleanest immunity to fixation.
-  const session = await createSession(db, userId, meta, now);
+  const session = await createSession(db, userId, meta, now, lifetimes);
   await recordEvent(db, { userId, kind: 'login_succeeded', meta, at: now, metadata: { via } });
 
   if (!seenBefore) {

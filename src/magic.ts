@@ -21,6 +21,7 @@ import { createMailer, type Mailer } from './mail.ts';
 import { addressKey, createPgRateLimiter, limiterKey, type RateLimiter } from './ratelimit.ts';
 import { realmOf, realmSubject } from './realm.ts';
 import { finishLogin } from './session-login.ts';
+import { sessionLifetimes } from './sessions.ts';
 import { unavailable } from './standing.ts';
 import { expiresIn, issueToken, sha256 } from './tokens.ts';
 import type {
@@ -77,6 +78,7 @@ export function createMagic(opts: MagicOptions): Magic {
   // config everywhere); it also validates the pepper keyring up front.
   createCredentials(config);
   const realm = realmOf(config);
+  const lifetimes = sessionLifetimes(config);
   const rateLimiter = opts.rateLimiter === undefined ? createPgRateLimiter({ db, clock }) : opts.rateLimiter;
   const limit = async (key: string): Promise<void> => {
     if (!rateLimiter) return;
@@ -158,7 +160,7 @@ export function createMagic(opts: MagicOptions): Magic {
         const pending = await opts.secondFactor.pendingFor(outcome.userId, now);
         if (pending) return { kind: 'mfa_required', pendingToken: pending };
       }
-      return finishLogin(db, mailer, outcome.userId, outcome.email, meta, now, opts.logger, 'magic_link');
+      return finishLogin(db, mailer, outcome.userId, outcome.email, meta, now, opts.logger, 'magic_link', lifetimes);
     },
 
     async sweep(now = clock()) {

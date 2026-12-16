@@ -16,7 +16,7 @@ import { realmOf, realmSubject } from './realm.ts';
 import { revokeUserRefreshFamilies } from './refresh-families.ts';
 import { assertRegistrationAllowed } from './registration.ts';
 import { finishLogin } from './session-login.ts';
-import { dropOutstandingLinks, revokeAllSessions, rotateSession } from './sessions.ts';
+import { dropOutstandingLinks, revokeAllSessions, rotateSession, sessionLifetimes } from './sessions.ts';
 import { expiresIn, issueToken, sha256 } from './tokens.ts';
 import type {
   Clock,
@@ -124,6 +124,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
   // realm (src/realm.ts): an address or a link from another realm is not found.
   const realm = realmOf(config);
   const subject = (email: string) => realmSubject(realm, email);
+  const lifetimes = sessionLifetimes(config);
 
   const findByEmail = async (email: string): Promise<UserRow | null> => {
     const rows = await db.query<UserRow>(
@@ -374,7 +375,7 @@ export function createAccounts(deps: AccountsDeps): Accounts {
         if (pending) return { kind: 'mfa_required', pendingToken: pending };
       }
 
-      return finishLogin(db, mailer, user.id, user.email, meta, now, deps.logger);
+      return finishLogin(db, mailer, user.id, user.email, meta, now, deps.logger, 'password', lifetimes);
     },
 
     /**
